@@ -12,7 +12,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" href="icon-192.png">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=2">
 </head>
 <body>
 
@@ -52,7 +52,17 @@
       <h1 id="folderName"></h1>
       <button id="menuBtn" class="icon" type="button" aria-label="設定"><svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h14"/></svg></button>
     </div>
-    <div id="videoBox" hidden><video id="video" playsinline controls preload="auto"></video></div>
+    <div id="videoBox" hidden><video id="video" playsinline preload="auto"></video>
+      <div id="vui">
+        <div class="vtop"><span id="vTitle"></span></div>
+        <div class="vmid">
+          <button id="vPrev" class="icon" type="button" aria-label="上一首"><svg viewBox="0 0 24 24"><path d="M6 5v14M19 5L9 12l10 7z"/></svg></button>
+          <button id="vPlay" class="icon" type="button" aria-label="播放"><svg viewBox="0 0 24 24"><path id="vPlayPath" d="M8 5l11 7-11 7z"/></svg></button>
+          <button id="vNext" class="icon" type="button" aria-label="下一首"><svg viewBox="0 0 24 24"><path d="M18 5v14M5 5l10 7-10 7z"/></svg></button>
+        </div>
+        <div class="vbot"><span id="vCur">0:00</span><input id="vSeek" type="range" min="0" max="1000" value="0" aria-label="播放進度"><span id="vDur">0:00</span>
+          <button id="fsBtn" class="icon" type="button" aria-label="全螢幕"><svg viewBox="0 0 24 24"><path id="fsPath" d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button></div>
+      </div></div>
     <div id="renewBar" class="notice" hidden><span id="renewText"></span><button id="renewBtn" type="button">重新登入</button></div>
     <div id="resumeBar" class="notice" hidden><span id="resumeText"></span><button id="resumeBtn" type="button">繼續播放</button></div>
   </header>
@@ -94,8 +104,9 @@
 </dialog>
 
 <audio id="audio" preload="auto"></audio>
+<div id="loading" role="status"><i></i><span>載入中…</span></div>
 <div id="toast" role="status" hidden></div>
 <script src="config.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>

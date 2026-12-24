@@ -6,6 +6,21 @@ const SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
 const HERE = location.origin + location.pathname.replace(/index\.html$/, '');
 const $ = id => document.getElementById(id);
 
+/* ---------- 載入中提示 ---------- */
+if (!$('loading')) { const d = document.createElement('div'); d.id = 'loading'; d.innerHTML = '<i></i><span></span>'; document.body.append(d); }
+const busy = { page: '載入中…', list: '', media: '' };
+let busyText = busy.page, slowTimer = 0;
+function setBusy(k, text) {
+  busy[k] = text;
+  const t = busy.page || busy.list || (wantPlay ? busy.media : '');
+  if (t === busyText) return;
+  busyText = t;
+  clearTimeout(slowTimer);
+  $('loading').hidden = !t;
+  $('loading').querySelector('span').textContent = t;
+  if (t) slowTimer = setTimeout(() => { $('loading').querySelector('span').textContent = t + '\n網路較慢，請再等一下'; }, 10000);
+}
+
 /* ---------- 儲存 ---------- */
 const store = {
   get(k, d) { try { const v = localStorage.getItem('p.' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
@@ -34,6 +49,7 @@ function login(pick) {
   const state = crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2);
   store.set('state', state);
   saveLast();
+  setBusy('page', '前往 Google 登入…');
   const p = new URLSearchParams({ client_id: clientId(), redirect_uri: HERE, response_type: 'token', scope: SCOPE, state });
   const mail = store.get('mail', '');
   if (pick) p.set('prompt', 'select_account'); else if (mail) p.set('login_hint', mail);
@@ -107,6 +123,7 @@ async function openPath(p) {
   $('upBtn').disabled = p.length < 2;
   render();
   $('status').textContent = '讀取中…';
+  setBusy('list', '讀取資料夾…');
   try {
     const got = await listFolder(cur.id);
     if (no !== loadNo) return;
@@ -117,7 +134,7 @@ async function openPath(p) {
     if (no !== loadNo) return;
     if (e instanceof NeedLogin) { $('status').textContent = '要重新登入才能讀取檔案。'; return needLogin(); }
     $('status').textContent = e instanceof TypeError ? '連不上網路，請檢查連線後再試。' : e.message;
-  }
+  } finally { if (no === loadNo) setBusy('list', ''); }
 }
 function render() {
   const q = $('search').value.trim().toLowerCase();
@@ -162,7 +179,7 @@ function playList(list, id) {
   plain = list;
   queue = opt.shuffle ? mix(list, id) : list.slice();
   qi = id ? queue.findIndex(x => x.id === id) : 0;
-  start();
+  start(id ? undefined : 0);
 }
 /* iPhone 規定要先「點一下」才准出聲；趁第一次點擊把另一個播放元件也解鎖，之後才能自動接播 */
 function unlock() {
@@ -190,6 +207,8 @@ function start(at) {
   delete el.dataset.quiet;
   startAt = at ?? (it.kind === 'video' ? store.get('pos', {})[it.id] || 0 : 0);
   $('videoBox').hidden = el !== video;
+  if (el !== video) setFull(false);
+  setBusy('media', `載入中…\n${title(it)}`);
   el.src = source(it);
   el.play().catch(e => { if (e.name === 'NotAllowedError') { wantPlay = false; paint(); toast('請按播放鍵開始'); } });
   paint();
@@ -207,7 +226,7 @@ function step(d, auto) {
   }
   if (n < 0) n = queue.length - 1;
   qi = n;
-  start();
+  start(0);
 }
 function toggle() {
   if (!current()) return;
@@ -239,12 +258,14 @@ for (const m of [video, audio]) {
     if (startAt > 5 && startAt < m.duration - 10) m.currentTime = startAt;
     startAt = 0;
   }));
-  m.addEventListener('playing', mine(() => { fails = 0; wantPlay = true; paint(); }));
+  m.addEventListener('waiting', mine(() => { if (!busy.media) setBusy('media', '緩衝中…'); }));
+  m.addEventListener('playing', mine(() => { setBusy('media', ''); fails = 0; wantPlay = true; paint(); }));
   m.addEventListener('pause', mine(() => { saveLast(); paint(); }));
   m.addEventListener('ended', mine(() => { setPos(current(), 0); step(1, true); }));
   m.addEventListener('error', mine(failed));
   m.addEventListener('timeupdate', mine(() => {
     drawTime();
+    if (busy.media && !el.seeking && el.readyState > 2) setBusy('media', '');
     if (Date.now() - lastSave > 5000) { lastSave = Date.now(); saveLast(); }
   }));
   m.addEventListener('durationchange', mine(drawTime));
@@ -271,6 +292,7 @@ function saveLast() {
 /* ---------- 播放列 ---------- */
 let dragging = false;
 function paint() {
+  setBusy('media', busy.media);
   const it = current();
   $('player').hidden = !it;
   if (!it) return;
@@ -280,6 +302,11 @@ function paint() {
   $('playPath').setAttribute('d', on ? 'M8 5v14M16 5v14' : 'M8 5l11 7-11 7z');
   $('playPath').setAttribute('stroke-width', on ? 4 : 2);
   $('play').setAttribute('aria-label', on ? '暫停' : '播放');
+  $('vPlay').setAttribute('aria-label', on ? '暫停' : '播放');
+  $('vPlayPath').setAttribute('d', $('playPath').getAttribute('d'));
+  $('vPlayPath').setAttribute('stroke-width', on ? 4 : 2);
+  $('vTitle').textContent = title(it);
+  if (!on && full) wake();
   $('shuffle').setAttribute('aria-pressed', opt.shuffle);
   $('loop').classList.toggle('active', opt.loop !== 'off');
   $('loop').setAttribute('aria-label', '循環：' + { off: '關閉', all: '全部', one: '單曲' }[opt.loop]);
@@ -292,7 +319,8 @@ function paint() {
 function drawTime() {
   const d = isFinite(el.duration) ? el.duration : 0;
   if (!dragging) { $('seek').value = d ? el.currentTime / d * 1000 : 0; $('tCur').textContent = clock(el.currentTime); }
-  $('tDur').textContent = clock(d);
+  $('tDur').textContent = $('vDur').textContent = clock(d);
+  if (!dragging) { $('vSeek').value = $('seek').value; $('vCur').textContent = $('tCur').textContent; }
 }
 if ('mediaSession' in navigator) {
   const on = (a, f) => { try { navigator.mediaSession.setActionHandler(a, f); } catch {} };
@@ -318,8 +346,42 @@ $('loop').onclick = () => {
 let toastTimer;
 function toast(t) { $('toast').textContent = t; $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { $('toast').hidden = true; }, 2800); }
 
+/* ---------- 全螢幕 ---------- */
+// iPhone 內建的全螢幕不能加按鈕，所以自己把影片鋪滿畫面
+let full = false, idleTimer = 0;
+function wake() {
+  document.body.classList.remove('idle');
+  clearTimeout(idleTimer);
+  if (full) idleTimer = setTimeout(() => { if (wantPlay && !busyText && !dragging) document.body.classList.add('idle'); else wake(); }, 3000);
+}
+function setFull(on) {
+  if (on === full) return;
+  full = on;
+  document.body.classList.toggle('full', on);
+  $('fsBtn').setAttribute('aria-label', on ? '離開全螢幕' : '全螢幕');
+  $('fsPath').setAttribute('d', on ? 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5' : 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5');
+  
+  if (on && document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+  if (!on && document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  wake();
+}
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement) setFull(false); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') setFull(false); });
+$('fsBtn').onclick = () => setFull(!full);
+$('vPlay').onclick = () => { toggle(); wake(); };
+$('vNext').onclick = () => { step(1); wake(); };
+$('vPrev').onclick = () => { $('prev').onclick(); wake(); };
+$('vSeek').oninput = () => { $('seek').value = $('vSeek').value; $('seek').oninput(); $('vCur').textContent = $('tCur').textContent; wake(); };
+$('vSeek').onchange = () => { $('seek').value = $('vSeek').value; $('seek').onchange(); };
+$('videoBox').onclick = e => {
+  if (e.target.closest('button,input')) return;
+  if (!full) return toggle();
+  if (document.body.classList.contains('idle')) wake(); else if (wantPlay) { clearTimeout(idleTimer); document.body.classList.add('idle'); }
+};
+
 /* ---------- 登入到期 ---------- */
 function needLogin() {
+  setFull(false);
   wantPlay = false;
   el.pause();
   paint();
@@ -384,8 +446,9 @@ document.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => {
   try { await navigator.clipboard.writeText($(b.dataset.copy).textContent); b.textContent = '已複製'; setTimeout(() => { b.textContent = '複製'; }, 1500); }
   catch { getSelection().selectAllChildren($(b.dataset.copy)); }
 });
-function show(id) { for (const p of ['setup', 'login', 'app']) $(p).hidden = p !== id; }
+function show(id) { setBusy('page', ''); for (const p of ['setup', 'login', 'app']) $(p).hidden = p !== id; }
 addEventListener('pagehide', saveLast);
+addEventListener('pageshow', e => { if (e.persisted) setBusy('page', ''); });
 document.addEventListener('visibilitychange', () => { if (document.hidden) saveLast(); });
 
 /* ---------- 啟動 ---------- */
