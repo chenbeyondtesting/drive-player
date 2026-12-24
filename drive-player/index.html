@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#f3f5f1" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#141a17" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="我的影音">
+<title>我的影音</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<main id="setup" class="page" hidden>
+  <h1>我的影音</h1>
+  <p>第一次使用，要先連到你的 Google Drive。</p>
+  <ol class="steps">
+    <li>到 Google Cloud 建立「OAuth 用戶端 ID」時，把下面兩個值貼進去：
+      <div class="field"><span>已授權的 JavaScript 來源</span>
+        <div class="copy"><code id="vOrigin"></code><button type="button" data-copy="vOrigin">複製</button></div></div>
+      <div class="field"><span>已授權的重新導向 URI</span>
+        <div class="copy"><code id="vRedirect"></code><button type="button" data-copy="vRedirect">複製</button></div></div>
+    </li>
+    <li>把拿到的用戶端 ID 貼在這裡：
+      <form id="setupForm">
+        <label class="field"><span>用戶端 ID</span>
+          <input id="clientInput" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="xxxx.apps.googleusercontent.com"></label>
+        <p id="setupError" class="error" role="alert" hidden></p>
+        <button class="primary" type="submit">儲存</button>
+      </form>
+    </li>
+  </ol>
+</main>
+
+<main id="login" class="page" hidden>
+  <h1>我的影音</h1>
+  <p>登入後就能播放 Drive 裡的音樂和影片。只會讀取，不會修改或刪除檔案。</p>
+  <button id="loginBtn" class="primary" type="button">用 Google 登入</button>
+  <p id="loginError" class="error" role="alert" hidden></p>
+  <button id="resetBtn" class="link" type="button">更改用戶端 ID</button>
+</main>
+
+<div id="app" hidden>
+  <header>
+    <div class="bar">
+      <button id="upBtn" class="icon" type="button" aria-label="回上一層"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+      <h1 id="folderName"></h1>
+      <button id="menuBtn" class="icon" type="button" aria-label="設定"><svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h14"/></svg></button>
+    </div>
+    <div id="videoBox" hidden><video id="video" playsinline controls preload="auto"></video></div>
+    <div id="renewBar" class="notice" hidden><span id="renewText"></span><button id="renewBtn" type="button">重新登入</button></div>
+    <div id="resumeBar" class="notice" hidden><span id="resumeText"></span><button id="resumeBtn" type="button">繼續播放</button></div>
+  </header>
+
+  <main>
+    <div class="tools">
+      <input id="search" type="search" placeholder="搜尋這個資料夾" aria-label="搜尋這個資料夾">
+      <button id="playAll" type="button">全部播放</button>
+    </div>
+    <p id="status" class="status" role="status"></p>
+    <ul id="list"></ul>
+  </main>
+
+  <footer id="player" hidden>
+    <div class="now"><span id="nowTitle"></span><span id="nowPos"></span></div>
+    <div class="seek"><span id="tCur">0:00</span><input id="seek" type="range" min="0" max="1000" value="0" aria-label="播放進度"><span id="tDur">0:00</span></div>
+    <div class="ctrl">
+      <button id="shuffle" class="icon" type="button" aria-label="隨機播放" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M4 7h3l10 10h3M4 17h3l3-3M14 10l3-3h3M18 5l2 2-2 2M18 15l2 2-2 2"/></svg></button>
+      <button id="prev" class="icon" type="button" aria-label="上一首"><svg viewBox="0 0 24 24"><path d="M6 5v14M19 5L9 12l10 7z"/></svg></button>
+      <button id="play" class="icon big" type="button" aria-label="播放"><svg viewBox="0 0 24 24"><path id="playPath" d="M8 5l11 7-11 7z"/></svg></button>
+      <button id="next" class="icon" type="button" aria-label="下一首"><svg viewBox="0 0 24 24"><path d="M18 5v14M5 5l10 7-10 7z"/></svg></button>
+      <button id="loop" class="icon" type="button" aria-label="循環：關閉"><svg viewBox="0 0 24 24"><path d="M6 10V8h12l-3-3M18 14v2H6l3 3"/></svg><b id="loopOne" hidden>1</b></button>
+    </div>
+  </footer>
+</div>
+
+<dialog id="menu">
+  <h2>設定</h2>
+  <label class="row"><span>影片只聽聲音<small>鎖定螢幕時也能繼續聽，但流量不會變少</small></span><input id="audioOnly" type="checkbox"></label>
+  <form id="folderForm">
+    <label class="field"><span>貼上 Drive 資料夾網址，設成首頁</span>
+      <input id="folderInput" autocomplete="off" placeholder="https://drive.google.com/drive/folders/…"></label>
+    <p id="folderError" class="error" role="alert" hidden></p>
+    <div class="btns"><button type="submit">設成首頁</button><button id="setHere" type="button">用目前的資料夾</button></div>
+  </form>
+  <p id="account" class="muted"></p>
+  <div class="btns"><button id="renew2" type="button">重新登入</button><button id="logout" type="button">登出</button></div>
+  <button id="closeMenu" class="primary" type="button">完成</button>
+</dialog>
+
+<audio id="audio" preload="auto"></audio>
+<div id="toast" role="status" hidden></div>
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

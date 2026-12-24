@@ -1,0 +1,418 @@
+'use strict';
+const CFG = self.PLAYER_CONFIG || {};
+const API = CFG.api || 'https://www.googleapis.com/drive/v3';
+const AUTH = CFG.auth || 'https://accounts.google.com/o/oauth2/v2/auth';
+const SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
+const HERE = location.origin + location.pathname.replace(/index\.html$/, '');
+const $ = id => document.getElementById(id);
+
+/* ---------- 儲存 ---------- */
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('p.' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('p.' + k, JSON.stringify(v)); } catch {} },
+  del(k) { try { localStorage.removeItem('p.' + k); } catch {} },
+};
+function kv(mode, fn) {
+  return new Promise((ok, bad) => {
+    const r = indexedDB.open('player', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onerror = () => bad(r.error);
+    r.onsuccess = () => {
+      const db = r.result, tx = db.transaction('kv', mode), q = fn(tx.objectStore('kv'));
+      tx.oncomplete = () => { db.close(); ok(q.result); };
+      tx.onerror = tx.onabort = () => { db.close(); bad(tx.error); };
+    };
+  });
+}
+
+/* ---------- 登入 ---------- */
+let token = null;
+const clientId = () => store.get('client', '') || CFG.clientId || '';
+const valid = (ms = 30000) => !!token && token.exp - Date.now() > ms;
+
+function login(pick) {
+  const state = crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2);
+  store.set('state', state);
+  saveLast();
+  const p = new URLSearchParams({ client_id: clientId(), redirect_uri: HERE, response_type: 'token', scope: SCOPE, state });
+  const mail = store.get('mail', '');
+  if (pick) p.set('prompt', 'select_account'); else if (mail) p.set('login_hint', mail);
+  location.assign(AUTH + '?' + p);
+}
+
+async function takeRedirect() {
+  if (!/(access_token|error)=/.test(location.hash)) return '';
+  const h = new URLSearchParams(location.hash.slice(1));
+  history.replaceState(null, '', HERE);
+  const want = store.get('state', null);
+  store.del('state');
+  if (!want || h.get('state') !== want) return '登入資料對不上，請再登入一次。';
+  if (h.get('error')) return h.get('error') === 'access_denied' ? '你取消了授權，或這個帳號不在測試使用者名單裡。' : '登入失敗：' + h.get('error');
+  if (!(h.get('scope') || '').split(' ').includes(SCOPE)) return '沒有取得讀取 Drive 的權限。登入時請勾選允許查看 Drive 檔案。';
+  token = { access: h.get('access_token'), exp: Date.now() + (+h.get('expires_in') || 3600) * 1000 };
+  await kv('readwrite', s => s.put(token, 'token'));
+  return '';
+}
+
+/* ---------- Google Drive ---------- */
+class NeedLogin extends Error {}
+async function drive(path, params) {
+  if (!valid(0)) throw new NeedLogin();
+  const r = await fetch(`${API}/${path}?${new URLSearchParams(params)}`, { headers: { Authorization: 'Bearer ' + token.access } });
+  if (r.status === 401) { token = null; throw new NeedLogin(); }
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    const why = j.error?.errors?.[0]?.reason || '';
+    if (/accessNotConfigured/i.test(why)) throw new Error('Google Drive API 還沒啟用。請到 Google Cloud 按「啟用」，等幾分鐘再試。');
+    if (r.status === 404) throw new Error('找不到這個資料夾，或目前的帳號沒有權限。');
+    throw new Error(`Google Drive 回應錯誤（${r.status}），請稍後再試。`);
+  }
+  return r.json();
+}
+const FOLDER = 'application/vnd.google-apps.folder';
+const byName = new Intl.Collator('zh-Hant', { numeric: true }).compare;
+async function listFolder(id) {
+  const out = [];
+  let pageToken = '';
+  do {
+    const j = await drive('files', {
+      q: `'${id}' in parents and trashed = false and (mimeType = '${FOLDER}' or mimeType contains 'video/' or mimeType contains 'audio/')`,
+      fields: 'nextPageToken,files(id,name,mimeType,size)', pageSize: 1000,
+      supportsAllDrives: true, includeItemsFromAllDrives: true, ...(pageToken && { pageToken }),
+    });
+    out.push(...j.files);
+    pageToken = j.nextPageToken;
+  } while (pageToken);
+  const items = out.map(f => ({ id: f.id, name: f.name, size: +f.size || 0, kind: f.mimeType === FOLDER ? 'folder' : f.mimeType.startsWith('video/') ? 'video' : 'audio' }));
+  return items.sort((a, b) => (b.kind === 'folder') - (a.kind === 'folder') || byName(a.name, b.name));
+}
+
+/* ---------- 資料夾畫面 ---------- */
+const ROOT = { id: 'root', name: '我的雲端硬碟' };
+let path = [], items = [], loadNo = 0;
+const ICON = {
+  folder: 'M3 7a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+  video: 'M4 6h16v12H4zM10 9.5l4.5 2.5-4.5 2.5z',
+  audio: 'M9 18V6l10-2v12M9 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM19 16a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z',
+};
+const title = it => it.name.replace(/\.[a-z0-9]{2,4}$/i, '');
+const sizeText = n => n >= 1e9 ? (n / 1e9).toFixed(1) + ' GB' : n >= 1e6 ? Math.round(n / 1e6) + ' MB' : Math.max(1, Math.round(n / 1e3)) + ' KB';
+
+async function openPath(p) {
+  path = p;
+  const no = ++loadNo, cur = p[p.length - 1];
+  items = [];
+  $('search').value = '';
+  $('folderName').textContent = cur.name;
+  $('upBtn').disabled = p.length < 2;
+  render();
+  $('status').textContent = '讀取中…';
+  try {
+    const got = await listFolder(cur.id);
+    if (no !== loadNo) return;
+    items = got;
+    store.set('path', p);
+    render();
+  } catch (e) {
+    if (no !== loadNo) return;
+    if (e instanceof NeedLogin) { $('status').textContent = '要重新登入才能讀取檔案。'; return needLogin(); }
+    $('status').textContent = e instanceof TypeError ? '連不上網路，請檢查連線後再試。' : e.message;
+  }
+}
+function render() {
+  const q = $('search').value.trim().toLowerCase();
+  const shown = items.filter(i => i.name.toLowerCase().includes(q));
+  const pos = store.get('pos', {});
+  $('list').replaceChildren(...shown.map(it => {
+    const li = document.createElement('li'), b = document.createElement('button');
+    b.type = 'button';
+    b.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICON[it.kind]}"/></svg><span class="t"><span></span><small></small></span>`;
+    b.querySelector('.t span').textContent = it.kind === 'folder' ? it.name : title(it);
+    const sub = b.querySelector('small');
+    if (it.kind === 'folder') sub.remove();
+    else sub.textContent = sizeText(it.size) + (pos[it.id] ? `，看到 ${clock(pos[it.id])}` : '');
+    if (current()?.id === it.id) { b.classList.add('on'); b.setAttribute('aria-current', 'true'); }
+    b.onclick = () => it.kind === 'folder' ? openPath([...path, { id: it.id, name: it.name }]) : playList(items.filter(x => x.kind !== 'folder'), it.id);
+    li.append(b);
+    return li;
+  }));
+  const media = shown.filter(i => i.kind !== 'folder').length;
+  $('playAll').disabled = !media;
+  $('status').textContent = items.length === 0 ? '這個資料夾沒有音樂或影片。' : shown.length === 0 ? '找不到符合的檔案。' : media ? `${media} 個檔案` : '';
+}
+
+/* ---------- 播放 ---------- */
+const video = $('video'), audio = $('audio');
+const opt = { shuffle: store.get('shuffle', false), loop: store.get('loop', 'off'), audioOnly: store.get('audioOnly', false) };
+let queue = [], qi = -1, el = audio, startAt = 0, direct = false, fails = 0, unlocked = false, wantPlay = false, skipTimer = 0;
+const current = () => queue[qi];
+const clock = s => { s = Math.floor(s || 0); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = String(s % 60).padStart(2, '0'); return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`; };
+const elFor = it => it.kind === 'video' && !opt.audioOnly ? video : audio;
+
+function mix(list, firstId) {
+  const a = list.slice();
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  if (firstId) { const k = a.findIndex(x => x.id === firstId); a.unshift(a.splice(k, 1)[0]); }
+  return a;
+}
+let plain = [];
+function playList(list, id) {
+  unlock();
+  fails = 0;
+  plain = list;
+  queue = opt.shuffle ? mix(list, id) : list.slice();
+  qi = id ? queue.findIndex(x => x.id === id) : 0;
+  start();
+}
+/* iPhone 規定要先「點一下」才准出聲；趁第一次點擊把另一個播放元件也解鎖，之後才能自動接播 */
+function unlock() {
+  if (unlocked) return;
+  unlocked = true;
+  const wav = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
+  for (const m of [video, audio]) { m.dataset.quiet = '1'; m.src = wav; m.play().catch(() => {}); }
+}
+function source(it) {
+  return !direct && navigator.serviceWorker?.controller
+    ? `${HERE}media/${encodeURIComponent(it.id)}?size=${it.size}`
+    : `${API}/files/${encodeURIComponent(it.id)}?${new URLSearchParams({ alt: 'media', supportsAllDrives: true, access_token: token.access })}`;
+}
+function start(at) {
+  const it = current();
+  if (!it) return;
+  clearTimeout(skipTimer);
+  wantPlay = true;
+  $('resumeBar').hidden = true;
+  if (!valid()) { startAt = at ?? 0; paint(); saveLast(); return needLogin(); }
+  const nextEl = elFor(it), other = nextEl === video ? audio : video;
+  other.pause();
+  if (other.getAttribute('src')) { other.removeAttribute('src'); other.load(); }
+  el = nextEl;
+  delete el.dataset.quiet;
+  startAt = at ?? (it.kind === 'video' ? store.get('pos', {})[it.id] || 0 : 0);
+  $('videoBox').hidden = el !== video;
+  el.src = source(it);
+  el.play().catch(e => { if (e.name === 'NotAllowedError') { wantPlay = false; paint(); toast('請按播放鍵開始'); } });
+  paint();
+  render();
+  saveLast();
+}
+function step(d, auto) {
+  if (!queue.length) return;
+  if (auto && opt.loop === 'one') return start(0);
+  let n = qi + d;
+  if (n >= queue.length) {
+    if (auto && opt.loop === 'off') { wantPlay = false; paint(); return; }
+    if (opt.shuffle) queue = mix(queue);
+    n = 0;
+  }
+  if (n < 0) n = queue.length - 1;
+  qi = n;
+  start();
+}
+function toggle() {
+  if (!current()) return;
+  if (!el.getAttribute('src') || el.dataset.quiet || el.error) { unlock(); return start(startAt); }
+  if (el.paused) { if (!valid()) { startAt = el.currentTime; return needLogin(); } wantPlay = true; el.play().catch(() => {}); }
+  else { wantPlay = false; el.pause(); }
+}
+async function failed() {
+  const it = current(), at = el.currentTime || startAt;
+  startAt = at;
+  if (!valid()) return needLogin();
+  try { await drive('about', { fields: 'user(emailAddress)' }); }
+  catch (e) {
+    if (e instanceof NeedLogin) return needLogin();
+    if (e instanceof TypeError) { wantPlay = false; paint(); return toast('網路中斷了，連線後再按播放'); }
+  }
+  if (current() !== it) return;
+  if (!direct) { direct = true; return start(at); }       // 換另一種連線方式再試一次
+  direct = false;
+  if (++fails >= Math.min(3, queue.length)) { wantPlay = false; paint(); return toast('連續幾個檔案都播不了，先停在這裡'); }
+  toast(`「${title(it)}」播不了，換下一個`);
+  skipTimer = setTimeout(() => step(1, true), 1500);
+}
+
+let lastSave = 0;
+for (const m of [video, audio]) {
+  const mine = fn => () => { if (m === el && !m.dataset.quiet && m.getAttribute('src')) fn(); };
+  m.addEventListener('loadedmetadata', mine(() => {
+    if (startAt > 5 && startAt < m.duration - 10) m.currentTime = startAt;
+    startAt = 0;
+  }));
+  m.addEventListener('playing', mine(() => { fails = 0; wantPlay = true; paint(); }));
+  m.addEventListener('pause', mine(() => { saveLast(); paint(); }));
+  m.addEventListener('ended', mine(() => { setPos(current(), 0); step(1, true); }));
+  m.addEventListener('error', mine(failed));
+  m.addEventListener('timeupdate', mine(() => {
+    drawTime();
+    if (Date.now() - lastSave > 5000) { lastSave = Date.now(); saveLast(); }
+  }));
+  m.addEventListener('durationchange', mine(drawTime));
+}
+function setPos(it, s) {
+  if (!it || it.kind !== 'video') return;
+  const p = store.get('pos', {});
+  delete p[it.id];
+  if (s > 10) p[it.id] = Math.floor(s);
+  const keys = Object.keys(p);
+  if (keys.length > 300) delete p[keys[0]];
+  store.set('pos', p);
+}
+function saveLast() {
+  const it = current();
+  if (!it) return;
+  const live = el.getAttribute('src') && !el.dataset.quiet && !startAt;
+  const t = live ? el.currentTime : startAt;
+  if (live && !el.ended && el.currentTime > 0) setPos(it, el.duration - t < 10 ? 0 : t);
+  const from = Math.max(0, qi - 100);
+  store.set('last', { queue: queue.slice(from, from + 500), qi: qi - from, at: Math.floor(t) });
+}
+
+/* ---------- 播放列 ---------- */
+let dragging = false;
+function paint() {
+  const it = current();
+  $('player').hidden = !it;
+  if (!it) return;
+  const on = wantPlay && !(el.paused && el.readyState > 2);
+  $('nowTitle').textContent = title(it);
+  $('nowPos').textContent = `${qi + 1} / ${queue.length}`;
+  $('playPath').setAttribute('d', on ? 'M8 5v14M16 5v14' : 'M8 5l11 7-11 7z');
+  $('playPath').setAttribute('stroke-width', on ? 4 : 2);
+  $('play').setAttribute('aria-label', on ? '暫停' : '播放');
+  $('shuffle').setAttribute('aria-pressed', opt.shuffle);
+  $('loop').classList.toggle('active', opt.loop !== 'off');
+  $('loop').setAttribute('aria-label', '循環：' + { off: '關閉', all: '全部', one: '單曲' }[opt.loop]);
+  $('loopOne').hidden = opt.loop !== 'one';
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.metadata = new MediaMetadata({ title: title(it), artist: path[path.length - 1]?.name || '', artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
+    navigator.mediaSession.playbackState = on ? 'playing' : 'paused';
+  }
+}
+function drawTime() {
+  const d = isFinite(el.duration) ? el.duration : 0;
+  if (!dragging) { $('seek').value = d ? el.currentTime / d * 1000 : 0; $('tCur').textContent = clock(el.currentTime); }
+  $('tDur').textContent = clock(d);
+}
+if ('mediaSession' in navigator) {
+  const on = (a, f) => { try { navigator.mediaSession.setActionHandler(a, f); } catch {} };
+  on('play', toggle); on('pause', toggle);
+  on('previoustrack', () => step(-1)); on('nexttrack', () => step(1));
+  on('seekto', e => { el.currentTime = e.seekTime; });
+}
+$('seek').oninput = () => { dragging = true; $('tCur').textContent = clock($('seek').value / 1000 * (el.duration || 0)); };
+$('seek').onchange = () => { dragging = false; if (isFinite(el.duration)) el.currentTime = $('seek').value / 1000 * el.duration; };
+$('play').onclick = toggle;
+$('next').onclick = () => { unlock(); step(1); };
+$('prev').onclick = () => { unlock(); if (el.currentTime > 5) el.currentTime = 0; else step(-1); };
+$('shuffle').onclick = () => {
+  opt.shuffle = !opt.shuffle; store.set('shuffle', opt.shuffle);
+  const it = current();
+  if (it) { queue = opt.shuffle ? mix(queue, it.id) : (plain.some(x => x.id === it.id) ? plain.slice() : queue); qi = queue.findIndex(x => x.id === it.id); saveLast(); }
+  paint(); toast(opt.shuffle ? '隨機播放' : '照順序播放');
+};
+$('loop').onclick = () => {
+  opt.loop = { off: 'all', all: 'one', one: 'off' }[opt.loop]; store.set('loop', opt.loop);
+  paint(); toast({ off: '不循環', all: '全部循環', one: '單曲循環' }[opt.loop]);
+};
+let toastTimer;
+function toast(t) { $('toast').textContent = t; $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { $('toast').hidden = true; }, 2800); }
+
+/* ---------- 登入到期 ---------- */
+function needLogin() {
+  wantPlay = false;
+  el.pause();
+  paint();
+  $('renewText').textContent = '登入到期了，重新登入就能接著播';
+  $('renewBar').hidden = false;
+}
+setInterval(() => {
+  if ($('app').hidden || !token) return;
+  const left = Math.ceil((token.exp - Date.now()) / 60000);
+  if (left <= 10 && left > 0) { $('renewText').textContent = `登入再 ${left} 分鐘到期`; $('renewBar').hidden = false; }
+}, 20000);
+
+/* ---------- 按鈕與設定 ---------- */
+$('upBtn').onclick = () => { if (path.length > 1) openPath(path.slice(0, -1)); };
+$('search').oninput = render;
+$('playAll').onclick = () => {
+  const q = $('search').value.trim().toLowerCase();
+  playList(items.filter(i => i.kind !== 'folder' && i.name.toLowerCase().includes(q)));
+};
+$('renewBtn').onclick = $('renew2').onclick = $('loginBtn').onclick = () => login(false);
+$('resumeBtn').onclick = () => { unlock(); start(startAt); };
+$('menuBtn').onclick = () => { $('audioOnly').checked = opt.audioOnly; $('account').textContent = store.get('mail', '') && '目前帳號：' + store.get('mail', ''); $('folderError').hidden = true; $('menu').showModal(); };
+$('closeMenu').onclick = () => $('menu').close();
+$('audioOnly').onchange = e => {
+  opt.audioOnly = e.target.checked; store.set('audioOnly', opt.audioOnly);
+  if (current()?.kind === 'video' && el.getAttribute('src') && !el.paused) start(el.currentTime);
+};
+$('setHere').onclick = () => { const f = path[path.length - 1]; store.set('home', f); $('menu').close(); openPath([f]); toast(`首頁設成「${f.name}」`); };
+$('folderForm').onsubmit = async e => {
+  e.preventDefault();
+  const v = $('folderInput').value.trim();
+  const id = (/folders\/([\w-]{10,})/.exec(v) || /[?&]id=([\w-]{10,})/.exec(v) || /^([\w-]{10,})$/.exec(v) || [])[1];
+  const bad = t => { $('folderError').textContent = t; $('folderError').hidden = false; };
+  if (!id) return bad('這不是資料夾網址。請在 Drive 打開資料夾，複製網址再貼上。');
+  try {
+    const f = await drive('files/' + id, { fields: 'id,name,mimeType', supportsAllDrives: true });
+    if (f.mimeType !== FOLDER) return bad('這是檔案，不是資料夾。');
+    const home = { id: f.id, name: f.name };
+    store.set('home', home); $('folderInput').value = ''; $('menu').close(); openPath([home]);
+  } catch (err) {
+    if (err instanceof NeedLogin) { $('menu').close(); return needLogin(); }
+    bad(err instanceof TypeError ? '連不上網路，請稍後再試。' : err.message);
+  }
+};
+$('logout').onclick = async () => {
+  el.pause(); queue = []; qi = -1; token = null;
+  await kv('readwrite', s => s.delete('token'));
+  for (const k of ['last', 'path', 'home', 'mail', 'pos']) store.del(k);
+  location.replace(HERE);
+};
+$('setupForm').onsubmit = e => {
+  e.preventDefault();
+  const v = $('clientInput').value.trim();
+  if (!/^[\w-]+\.apps\.googleusercontent\.com$/.test(v)) {
+    $('setupError').textContent = '格式不對。用戶端 ID 的結尾是 .apps.googleusercontent.com';
+    $('setupError').hidden = false; return;
+  }
+  store.set('client', v); show('login');
+};
+$('resetBtn').onclick = () => { $('clientInput').value = clientId(); show('setup'); };
+document.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => {
+  try { await navigator.clipboard.writeText($(b.dataset.copy).textContent); b.textContent = '已複製'; setTimeout(() => { b.textContent = '複製'; }, 1500); }
+  catch { getSelection().selectAllChildren($(b.dataset.copy)); }
+});
+function show(id) { for (const p of ['setup', 'login', 'app']) $(p).hidden = p !== id; }
+addEventListener('pagehide', saveLast);
+document.addEventListener('visibilitychange', () => { if (document.hidden) saveLast(); });
+
+/* ---------- 啟動 ---------- */
+(async () => {
+  $('vOrigin').textContent = location.origin;
+  $('vRedirect').textContent = HERE;
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  let err = '';
+  try { err = await takeRedirect(); if (!token) token = await kv('readonly', s => s.get('token')); } catch { err = err || '這個瀏覽器不能儲存登入資料，請關閉無痕模式。'; }
+  if (!clientId()) return show('setup');
+  if (!valid()) {
+    token = null;
+    show('login');
+    $('loginError').textContent = err; $('loginError').hidden = !err;
+    return;
+  }
+  show('app');
+  const last = store.get('last', null);
+  if (last?.queue?.[last.qi]) {
+    queue = plain = last.queue; qi = last.qi; startAt = last.at || 0;
+    $('resumeText').textContent = `上次播到：${title(current())}${startAt ? ' ' + clock(startAt) : ''}`;
+    $('resumeBar').hidden = false;
+    $('tCur').textContent = clock(startAt);
+    paint();
+  }
+  const home = store.get('home', ROOT);
+  const p = store.get('path', null);
+  openPath(p?.length ? p : [home]);
+  if (!store.get('mail', '')) drive('about', { fields: 'user(emailAddress)' }).then(j => store.set('mail', j.user.emailAddress)).catch(() => {});
+})();
