@@ -161,7 +161,7 @@ function render() {
 /* ---------- 播放 ---------- */
 const video = $('video'), audio = $('audio');
 const opt = { shuffle: store.get('shuffle', false), loop: store.get('loop', 'off'), audioOnly: store.get('audioOnly', false) };
-let queue = [], qi = -1, el = audio, startAt = 0, direct = false, fails = 0, unlocked = false, wantPlay = false, skipTimer = 0;
+let queue = [], qi = -1, el = audio, startAt = 0, direct = false, fails = 0, unlocked = false, wantPlay = false, skipTimer = 0, offer = 0;
 const current = () => queue[qi];
 const clock = s => { s = Math.floor(s || 0); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = String(s % 60).padStart(2, '0'); return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`; };
 const elFor = it => it.kind === 'video' && !opt.audioOnly ? video : audio;
@@ -179,7 +179,14 @@ function playList(list, id) {
   plain = list;
   queue = opt.shuffle ? mix(list, id) : list.slice();
   qi = id ? queue.findIndex(x => x.id === id) : 0;
-  start(id ? undefined : 0);
+  const half = id && current().kind === 'video' ? store.get('pos', {})[id] : 0;
+  start();
+  if (half && valid()) {   // 從頭播，但提醒上次看到哪裡
+    offer = half;
+    $('resumeText').textContent = `上次看到 ${clock(half)}`;
+    $('resumeBtn').textContent = '接著看';
+    $('resumeBar').hidden = false;
+  }
 }
 /* iPhone 規定要先「點一下」才准出聲；趁第一次點擊把另一個播放元件也解鎖，之後才能自動接播 */
 function unlock() {
@@ -199,13 +206,14 @@ function start(at) {
   clearTimeout(skipTimer);
   wantPlay = true;
   $('resumeBar').hidden = true;
+  offer = 0;
   if (!valid()) { startAt = at ?? 0; paint(); saveLast(); return needLogin(); }
   const nextEl = elFor(it), other = nextEl === video ? audio : video;
   other.pause();
   if (other.getAttribute('src')) { other.removeAttribute('src'); other.load(); }
   el = nextEl;
   delete el.dataset.quiet;
-  startAt = at ?? (it.kind === 'video' ? store.get('pos', {})[it.id] || 0 : 0);
+  startAt = at ?? 0;
   $('videoBox').hidden = el !== video;
   if (el !== video) setFull(false);
   setBusy('media', `載入中…\n${title(it)}`);
@@ -265,6 +273,7 @@ for (const m of [video, audio]) {
   m.addEventListener('error', mine(failed));
   m.addEventListener('timeupdate', mine(() => {
     drawTime();
+    if (offer && el.currentTime > 12) { offer = 0; $('resumeBar').hidden = true; }
     if (busy.media && !el.seeking && el.readyState > 2) setBusy('media', '');
     if (Date.now() - lastSave > 5000) { lastSave = Date.now(); saveLast(); }
   }));
@@ -402,7 +411,12 @@ $('playAll').onclick = () => {
   playList(items.filter(i => i.kind !== 'folder' && i.name.toLowerCase().includes(q)));
 };
 $('renewBtn').onclick = $('renew2').onclick = $('loginBtn').onclick = () => login(false);
-$('resumeBtn').onclick = () => { unlock(); start(startAt); };
+$('resumeBtn').onclick = () => {
+  if (!offer) { unlock(); return start(startAt); }
+  if (el.readyState > 0) el.currentTime = offer; else startAt = offer;
+  offer = 0;
+  $('resumeBar').hidden = true;
+};
 $('menuBtn').onclick = () => { $('audioOnly').checked = opt.audioOnly; $('account').textContent = store.get('mail', '') && '目前帳號：' + store.get('mail', ''); $('folderError').hidden = true; $('menu').showModal(); };
 $('closeMenu').onclick = () => $('menu').close();
 $('audioOnly').onchange = e => {
