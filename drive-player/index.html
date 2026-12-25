@@ -12,7 +12,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=6">
+<link rel="stylesheet" href="style.css?v=7">
 </head>
 <body>
 
@@ -79,7 +79,7 @@
       <input id="search" type="search" placeholder="搜尋這個資料夾" aria-label="搜尋這個資料夾">
       <button id="playAll" type="button">全部播放</button>
     </div>
-    <p id="status" class="status" role="status"></p>
+    <div class="under"><p id="status" class="status" role="status"></p><button id="dlAll" type="button" hidden></button></div>
     <ul id="list"></ul>
   </main>
 
@@ -99,6 +99,7 @@
 <dialog id="menu">
   <h2>設定</h2>
   <label class="row"><span>顯示歌詞<small>音樂檔旁邊有同檔名的 .lrc 就會顯示</small></span><input id="showLyrics" type="checkbox"></label>
+  <div class="row"><span>下載到手機的歌<small id="dlInfo"></small></span><button id="dlClear" type="button">全部刪除</button></div>
   <form id="folderForm">
     <label class="field"><span>想聽別的資料夾：先在 Drive 把它分享給 music-reader 帳號（檢視者），再貼上網址設成首頁</span>
       <input id="folderInput" autocomplete="off" placeholder="https://drive.google.com/drive/folders/…"></label>
@@ -115,6 +116,6 @@
 <div id="loading" role="status"><i></i><span>載入中…</span></div>
 <div id="toast" role="status" hidden></div>
 <script src="config.js"></script>
-<script src="app.js?v=13"></script>
+<script src="app.js?v=14"></script>
 </body>
 </html>

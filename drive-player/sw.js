@@ -1,9 +1,10 @@
 /* 把 <video>/<audio> 的請求轉給 Google Drive，並加上登入憑證，達成邊播邊載。 */
 importScripts('config.js');
 const API = (self.PLAYER_CONFIG && self.PLAYER_CONFIG.api) || 'https://www.googleapis.com/drive/v3';
-const SHELL = 'shell-v13';
-const FILES = ['./', 'index.html', 'style.css', 'app.js', 'config.js', 'manifest.webmanifest', 'icon-192.png'];
+const SHELL = 'shell-v14';
+const FILES = ['./', 'index.html', 'style.css', 'app.js', 'config.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
+let slowAt = 0;
 self.addEventListener('install', e => {
   self.skipWaiting();
   e.waitUntil(caches.open(SHELL).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))));
@@ -125,9 +126,14 @@ self.addEventListener('fetch', e => {
     e.respondWith(media(e.request, decodeURIComponent(rest.slice(6)), +u.searchParams.get('size')).catch(() => Response.error()));
     return;
   }
-  // 畫面檔案：先抓最新版，沒網路才用備份
-  e.respondWith(fetch(e.request).then(r => {
+  // 畫面檔案：先抓最新版，沒網路或 4 秒還沒回應就用備份
+  const net = fetch(e.request).then(r => {
     if (r.ok && !u.search) { const c = r.clone(); e.waitUntil(caches.open(SHELL).then(k => k.put(e.request, c))); }
     return r;
-  }).catch(async () => (await caches.match(e.request, { ignoreSearch: true })) || Response.error()));
+  });
+  net.then(() => { slowAt = 0; }, () => {});
+  const kept = () => caches.match(e.request, { ignoreSearch: true });
+  const wait = Date.now() - slowAt < 30000 ? 300 : 4000;     // 剛剛才等過一次，其他檔案就不再等那麼久
+  e.respondWith(Promise.race([net, new Promise(f => setTimeout(f, wait, 'slow'))])
+    .catch(() => null).then(async r => { if (r && r !== 'slow') return r; if (r) slowAt = Date.now(); return (await kept()) || net; }).catch(() => Response.error()));
 });

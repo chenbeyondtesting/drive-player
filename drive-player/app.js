@@ -40,6 +40,36 @@ function kv(mode, fn) {
   });
 }
 
+/* 訊號很弱時請求會一直卡著，超過時間就當作沒有網路 */
+async function timed(url, o = {}, ms = 12000) {
+  const c = new AbortController(), t = setTimeout(() => c.abort(), ms);
+  try { return await fetch(url, { ...o, signal: c.signal }); }
+  catch { throw new TypeError('offline'); }
+  finally { clearTimeout(t); }
+}
+let netDown = false, renewTry = 0;
+const off = () => netDown || navigator.onLine === false;
+
+/* ---------- 下載在手機裡的歌 ---------- */
+function box(mode, names, fn) {
+  return new Promise((ok, bad) => {
+    const r = indexedDB.open('offline', 1);
+    r.onupgradeneeded = () => { for (const n of ['meta', 'data', 'lists']) r.result.createObjectStore(n); };
+    r.onerror = () => bad(r.error);
+    r.onsuccess = () => {
+      const db = r.result;
+      let tx, q;
+      try { tx = db.transaction(names, mode); q = fn(tx); } catch (e) { db.close(); return bad(e); }
+      tx.oncomplete = () => { db.close(); ok(q?.result); };
+      tx.onerror = tx.onabort = () => { db.close(); bad(tx.error || new Error('db')); };
+    };
+  });
+}
+const saved = new Map();
+async function loadSaved() {
+  try { for (const m of await box('readonly', ['meta'], t => t.objectStore('meta').getAll()) || []) saved.set(m.id, m); } catch {}
+}
+
 /* ---------- 登入 ---------- */
 let token = null;
 const clientId = () => store.get('client', '') || CFG.clientId || '';
@@ -54,13 +84,14 @@ function renew(pass, fresh) {
     const key = store.get('key', '');
     if (!pass && !key) { renewWhy = 'denied'; return false; }
     try {
-      const r = await fetch(SERVER, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(pass ? { pass } : { key, fresh }) });
+      const r = await timed(SERVER, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(pass ? { pass } : { key, fresh }) });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) { renewWhy = j.error || 'server'; if (r.status === 401) store.del('key'); return false; }
       store.set('key', j.key);
       token = { access: j.access, exp: Date.now() + j.expires_in * 1000 };
       await kv('readwrite', s => s.put(token, 'token'));
       renewWhy = '';
+      netDown = false;
       return true;
     } catch { renewWhy = 'offline'; return false; }
   })().finally(() => { renewing = null; });
@@ -95,8 +126,9 @@ async function takeRedirect() {
 /* ---------- Google Drive ---------- */
 class NeedLogin extends Error {}
 async function drive(path, params, again) {
-  if (!valid(0) && !await renew()) { if (SERVER && renewWhy !== 'denied') throw new Error(whyText()); throw new NeedLogin(); }
-  const r = await fetch(`${API}/${path}?${new URLSearchParams(params)}`, { headers: { Authorization: 'Bearer ' + token.access } });
+  if (!valid(0) && !await renew()) { if (SERVER && renewWhy === 'offline') throw new TypeError('offline'); if (SERVER && renewWhy !== 'denied') throw new Error(whyText()); throw new NeedLogin(); }
+  const r = await timed(`${API}/${path}?${new URLSearchParams(params)}`, { headers: { Authorization: 'Bearer ' + token.access } });
+  netDown = false;
   if (r.status === 401) { token = null; if (SERVER && !again && await renew('', true)) return drive(path, params, true); throw new NeedLogin(); }
   if (!r.ok) {
     const j = await r.json().catch(() => ({}));
@@ -115,7 +147,7 @@ async function listFolder(id) {
   do {
     const j = await drive('files', {
       q: `${id === 'shared' ? 'sharedWithMe = true' : `'${id}' in parents`} and trashed = false`,
-      fields: 'nextPageToken,files(id,name,mimeType,size)', pageSize: 1000,
+      fields: 'nextPageToken,files(id,name,mimeType,size,md5Checksum)', pageSize: 1000,
       supportsAllDrives: true, includeItemsFromAllDrives: true, ...(pageToken && { pageToken }),
     });
     out.push(...j.files);
@@ -123,11 +155,11 @@ async function listFolder(id) {
   } while (pageToken);
   const kindOf = f => f.mimeType === FOLDER ? 'folder' : /\.(m4a|mp3|aac|flac|wav|ogg|opus)$/i.test(f.name) ? 'audio' : (/^(video|audio)\//.exec(f.mimeType) || [])[1];
   const stem = n => n.normalize('NFC').replace(/\.[a-z0-9]{2,4}$/i, '').trim().toLowerCase();
-  const words = new Map(out.filter(f => /\.lrc$/i.test(f.name)).map(f => [stem(f.name), f.id]));   // 同檔名的歌詞
+  const words = new Map(out.filter(f => /\.lrc$/i.test(f.name)).map(f => [stem(f.name), f]));   // 同檔名的歌詞
   const items = [];
   for (const f of out) {
     const kind = /\.lrc$/i.test(f.name) ? '' : kindOf(f);
-    if (kind) items.push({ id: f.id, name: f.name, size: +f.size || 0, kind, ...(kind === 'audio' && words.has(stem(f.name)) && { lrc: words.get(stem(f.name)) }) });
+    if (kind) items.push({ id: f.id, name: f.name, size: +f.size || 0, kind, md5: f.md5Checksum || '', ...(kind === 'audio' && words.has(stem(f.name)) && { lrc: words.get(stem(f.name)).id, lrcMd5: words.get(stem(f.name)).md5Checksum || '' }) });
   }
   return items.sort((a, b) => (b.kind === 'folder') - (a.kind === 'folder') || byName(a.name, b.name));
 }
@@ -152,18 +184,31 @@ async function openPath(p) {
   $('upBtn').hidden = p.length < 2;
   render();
   $('status').textContent = '讀取中…';
-  setBusy('list', '讀取資料夾…');
-  try {
-    const got = await listFolder(cur.id);
-    if (no !== loadNo) return;
-    if (cur.id === 'shared' && got.length === 1 && got[0].kind === 'folder') return openPath([{ id: got[0].id, name: got[0].name }]);   // 只有一個資料夾就直接打開
+  const apply = got => {
+    if (cur.id === 'shared' && got.length === 1 && got[0].kind === 'folder') { openPath([{ id: got[0].id, name: got[0].name }]); return true; }   // 只有一個資料夾就直接打開
     items = got;
     for (const q of queue) { const x = got.find(i => i.id === q.id); if (x) q.lrc = x.lrc; }   // 後來才補上的歌詞也接得到
     lyrics();
-    store.set('path', p);
+    store.set('path', path);
     render();
+  };
+  let old = null;
+  try { old = await box('readonly', ['lists'], t => t.objectStore('lists').get(cur.id)); } catch {}
+  if (no !== loadNo) return;
+  if (old?.length) { if (apply(old)) return; }      // 先顯示上次的清單，再去問有沒有更新
+  else setBusy('list', '讀取資料夾…');
+  try {
+    const got = await listFolder(cur.id);
+    if (no !== loadNo) return;
+    box('readwrite', ['lists'], t => t.objectStore('lists').put(got, cur.id)).catch(() => {});
+    if (!apply(got)) syncSaved(got);
   } catch (e) {
     if (no !== loadNo) return;
+    if (e instanceof TypeError) {
+      netDown = true;
+      if (!items.length && saved.size) items = [...saved.values()].map(m => m.it).sort((a, b) => byName(a.name, b.name));
+      if (items.length) return render();
+    }
     if (e instanceof NeedLogin) { $('status').textContent = '要重新登入才能讀取檔案。'; return needLogin(); }
     $('status').textContent = e instanceof TypeError ? '連不上網路，請檢查連線後再試。' : e.message;
   } finally { if (no === loadNo) setBusy('list', ''); }
@@ -195,15 +240,170 @@ function render() {
     const sub = b.querySelector('small');
     if (it.kind === 'folder') sub.remove();
     else sub.textContent = sizeText(it.size) + (it.lrc ? '，有歌詞' : '') + (pos[it.id] ? `，看到 ${clock(pos[it.id])}` : '');
+    if (saved.has(it.id)) sub.textContent += '，已下載';
     if (current()?.id === it.id) { b.classList.add('on'); b.setAttribute('aria-current', 'true'); }
     b.onclick = () => it.kind === 'folder' ? openPath([...path, { id: it.id, name: it.name }]) : playList(items.filter(x => x.kind !== 'folder'), it.id);
     li.append(b);
+    if (it.kind === 'audio') {
+      const d = document.createElement('button');
+      d.type = 'button';
+      d.className = 'dl';
+      d.dataset.id = it.id;
+      d.onclick = () => tapDl(it);
+      li.append(d);
+      paintDl(it, d);
+    }
+    li.classList.toggle('off', off() && it.kind !== 'folder' && !have(it));
     return li;
   }));
   const media = shown.filter(i => i.kind !== 'folder').length;
   $('playAll').disabled = !media;
-  $('status').textContent = items.length === 0 ? '這個資料夾沒有音樂或影片。' : shown.length === 0 ? '找不到符合的檔案。' : media ? `${media} 個檔案` : '';
+  $('status').textContent = items.length === 0 ? '這個資料夾沒有音樂或影片。' : shown.length === 0 ? '找不到符合的檔案。' : media ? off() ? `沒有網路，可以聽已下載的 ${shown.filter(have).length} 首` : `${media} 個檔案` : '';
+  paintAll();
 }
+
+/* ---------- 下載到手機 ---------- */
+const have = it => blobs.has(it.id) || saved.has(it.id);
+const fresh = it => saved.has(it.id) && (!it.md5 || saved.get(it.id).it.md5 === it.md5);    // 雲端換過檔案就要重抓
+const dl = { list: [], on: false, total: 0, done: 0, pct: 0, stop: null };
+const DLICON = { get: 'M12 4v11M7 11l5 5 5-5M5 20h14', ok: 'M5 12.5l4.5 4.5L19 7.5' };
+function paintDl(it, d = document.querySelector(`.dl[data-id="${CSS.escape(it.id)}"]`)) {
+  if (!d) return;
+  const k = dl.list.findIndex(x => x.id === it.id), ok = fresh(it);
+  d.classList.toggle('ok', ok && k < 0);
+  if (k >= 0) d.textContent = k ? '等待' : dl.pct + '%';
+  else d.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ok ? DLICON.ok : DLICON.get}"/></svg>`;
+  d.setAttribute('aria-label', `${title(it)}：${k >= 0 ? '下載中，點一下取消' : ok ? '已下載，點一下從手機刪除' : '下載到手機'}`);
+}
+const todo = () => items.filter(i => i.kind === 'audio' && i.size <= BIG && !fresh(i));
+function paintAll() {
+  const b = $('dlAll'), rest = todo(), songs = items.filter(i => i.kind === 'audio').length;
+  b.hidden = !songs || (!dl.on && off());
+  b.disabled = !dl.on && !rest.length;
+  b.textContent = dl.on ? `下載中 ${dl.done + 1} / ${dl.total}，點一下停止` : rest.length ? `下載${rest.length < songs ? '其餘' : '全部'} ${rest.length} 首（${sizeText(rest.reduce((n, i) => n + i.size, 0))}）` : '全部都已下載';
+}
+function addDl(list) {
+  const add = list.filter(i => i.size <= BIG && !fresh(i) && !dl.list.some(x => x.id === i.id));
+  if (!add.length) return;
+  if (off() && navigator.onLine === false) return toast('現在沒有網路，連線後再下載');
+  dl.list.push(...add);
+  dl.total += add.length;
+  navigator.storage?.persist?.().catch(() => {});
+  add.forEach(i => paintDl(i));
+  paintAll();
+  runDl();
+}
+function stopDl() {
+  const was = dl.list;
+  dl.list = [];
+  dl.stop?.abort();
+  was.forEach(i => paintDl(i));
+}
+async function tapDl(it) {
+  const k = dl.list.findIndex(x => x.id === it.id);
+  if (k >= 0) { dl.list.splice(k, 1); dl.total--; if (!k) dl.stop?.abort(); paintDl(it); return paintAll(); }
+  if (!fresh(it)) return addDl([it]);
+  if (!confirm(`從手機刪除「${title(it)}」？\nDrive 上的原檔不受影響。`)) return;
+  try { await box('readwrite', ['meta', 'data'], t => { t.objectStore('meta').delete(it.id); t.objectStore('data').delete(it.id); }); saved.delete(it.id); }
+  catch { toast('刪除失敗，請再試一次'); }
+  render();
+}
+async function saveOne(it) {
+  const job = dl.stop = new AbortController();
+  let buf, type = '';
+  if (blobs.has(it.id) && !saved.has(it.id)) {        // 剛聽過、已經在記憶體裡，不用再抓一次
+    const r = await fetch(blobs.get(it.id));
+    type = r.headers.get('Content-Type') || '';
+    buf = await r.arrayBuffer();
+  } else {
+    if (!valid(60000)) await renew();
+    if (!token) throw new Error('login');
+    const quiet = () => { clearTimeout(slow); slow = setTimeout(() => job.abort(), 25000); };
+    let slow = 0;
+    quiet();
+    try {
+      const r = await fetch(`${API}/files/${encodeURIComponent(it.id)}?alt=media&supportsAllDrives=true`, { headers: { Authorization: 'Bearer ' + token.access }, signal: job.signal });
+      if (!r.ok) throw new Error(r.status);
+      type = r.headers.get('Content-Type') || '';
+      const rd = r.body.getReader(), parts = [];
+      for (let got = 0; ;) {
+        const { done, value } = await rd.read();
+        if (done) break;
+        quiet();
+        parts.push(value);
+        got += value.length;
+        const pct = it.size ? Math.min(99, Math.floor(got / it.size * 100)) : 0;
+        if (pct !== dl.pct) { dl.pct = pct; paintDl(it); }
+      }
+      buf = await new Blob(parts).arrayBuffer();
+    } finally { clearTimeout(slow); }
+  }
+  if (it.size && buf.byteLength !== it.size) throw new Error('size');
+  const lines = it.lrc ? await getLrc(it.lrc) : null;
+  if (dl.list[0] !== it) return;                      // 抓到一半被取消
+  const m = { id: it.id, bytes: buf.byteLength, type, it, lines };
+  await box('readwrite', ['meta', 'data'], t => { t.objectStore('data').put(buf, it.id); t.objectStore('meta').put(m, it.id); });
+  saved.set(it.id, m);
+}
+async function runDl() {
+  if (dl.on) return;
+  dl.on = true;
+  let bad = 0;
+  keepAwake();
+  while (dl.list.length) {
+    const it = dl.list[0];
+    let ok = false;
+    for (let k = 0; k < 3 && !ok && dl.list[0] === it; k++) {
+      dl.pct = 0;
+      paintDl(it);
+      paintAll();
+      try { await saveOne(it); ok = true; }
+      catch (e) {
+        note('dl ' + (e.name || '') + ' ' + e.message);
+        if (e.name === 'QuotaExceededError') { stopDl(); toast('手機空間不夠，先停在這裡'); break; }
+        if (dl.list[0] !== it) break;
+        if (document.hidden) await new Promise(f => document.addEventListener('visibilitychange', f, { once: true }));   // 鎖屏會中斷，打開再繼續
+        else await new Promise(f => setTimeout(f, 1200));
+      }
+    }
+    if (dl.list[0] !== it) continue;                  // 已取消
+    dl.list.shift();
+    if (ok) dl.done++; else { bad++; dl.total--; }
+    if (!ok && navigator.onLine === false) stopDl();
+    render();
+  }
+  const n = dl.done;
+  dl.on = false; dl.done = dl.total = 0;
+  keepAwake();
+  render();
+  if (bad) toast(`有 ${bad} 首沒下載成功，請再按一次下載`);
+  else if (n) toast(`下載完成，${n} 首沒網路也能聽`);
+}
+async function syncSaved(got) {      // 歌詞後來補上或改過，手機裡的也跟著更新
+  for (const it of got) {
+    const m = saved.get(it.id);
+    if (!m || (m.it.lrc === it.lrc && m.it.lrcMd5 === it.lrcMd5 && m.it.name === it.name)) continue;
+    try {
+      if (it.lrc) { lrcs.delete(it.lrc); m.lines = null; }
+      const next = { ...m, lines: it.lrc ? await getLrc(it.lrc) : null, it: { ...it, md5: m.it.md5 } };
+      await box('readwrite', ['meta'], t => t.objectStore('meta').put(next, it.id));
+      saved.set(it.id, next);
+      if (current()?.id === it.id) lyrics(true);
+    } catch {}
+  }
+}
+$('dlAll').onclick = () => { if (dl.on) { stopDl(); paintAll(); } else addDl(todo()); };
+const savedText = () => saved.size ? `已下載 ${saved.size} 首，占 ${sizeText([...saved.values()].reduce((n, m) => n + m.bytes, 0))}` : '還沒有下載歌曲';
+$('dlClear').onclick = async () => {
+  if (!saved.size || !confirm(`從手機刪除全部 ${saved.size} 首？\nDrive 上的原檔不受影響。`)) return;
+  stopDl();
+  try { await box('readwrite', ['meta', 'data'], t => { t.objectStore('meta').clear(); t.objectStore('data').clear(); }); saved.clear(); } catch { toast('刪除失敗，請再試一次'); }
+  $('dlInfo').textContent = savedText();
+  $('dlClear').hidden = !saved.size;
+  render();
+};
+addEventListener('offline', () => { if (path.length) render(); });
+addEventListener('online', () => { netDown = false; if (path.length) $('search').value ? render() : openPath(path); });
 
 /* ---------- 播放 ---------- */
 const video = $('video'), audio = $('audio');
@@ -258,7 +458,7 @@ function sync() {       // 讓畫面跟上聲音
 }
 setInterval(sync, 250);
 async function keepAwake() {   // 靜音影片不會讓螢幕保持亮著，看影片時自己要求
-  const want = !document.hidden && (hasPicture() || (LY.lines.length > 0 && !$('lyricBox').hidden)) && wantPlay && !audio.paused;
+  const want = !document.hidden && (dl.on || (hasPicture() || (LY.lines.length > 0 && !$('lyricBox').hidden)) && wantPlay && !audio.paused);
   if (!navigator.wakeLock || want === !!awake) return;
   if (!want) { const w = awake; awake = null; if (w !== 'asking') w.release?.().catch(() => {}); return; }
   awake = 'asking';
@@ -323,10 +523,29 @@ function wanted() {            // 要準備好的歌：這首、後兩首，上�
 }
 function grab(it) {
   if (blobs.has(it.id)) return Promise.resolve(true);
+  if (saved.has(it.id)) return fromPhone(it);
   if (grabbing?.id === it.id) return grabbing.result;
   const p = fetchWhole(it);
   if (grabbing?.id === it.id) grabbing.result = p;
   return p;
+}
+const opening = new Map();
+function fromPhone(it) {
+  if (!opening.has(it.id)) opening.set(it.id, (async () => {
+    try {
+      const buf = await box('readonly', ['data'], t => t.objectStore('data').get(it.id));
+      if (!buf) throw 0;
+      if (!blobs.has(it.id) && wanted().some(x => x.id === it.id)) blobs.set(it.id, URL.createObjectURL(new Blob([buf], { type: saved.get(it.id)?.type || 'audio/mp4' })));
+      setTimeout(preload);
+      return blobs.has(it.id);
+    } catch {                       // iPhone 把資料清掉了：改回從網路播
+      note('phone copy lost');
+      saved.delete(it.id);
+      box('readwrite', ['meta'], t => t.objectStore('meta').delete(it.id)).catch(() => {});
+      return fetchWhole(it);
+    } finally { opening.delete(it.id); }
+  })());
+  return opening.get(it.id);
 }
 async function fetchWhole(it) {
   if (it.size > BIG || !valid()) return false;
@@ -361,11 +580,12 @@ function ahead() {
   return 0;
 }
 async function preload() {
+  if (current() && audio.currentTime >= 1.5) for (const x of wanted()) if (saved.has(x.id) && !blobs.has(x.id)) await fromPhone(x);
   if (!current() || grabbing || Date.now() < graceUntil) return;
   for (const x of wanted()) if (x.lrc && opt.lyrics && !lrcs.has(x.lrc) && valid()) { await getLrc(x.lrc).catch(() => {}); if (grabbing) return; }
   if (audio.currentTime < 1.5 && blobs.has(current().id)) return;   // 連續快按時先別急著抓
   const list = wanted(), prev = queue[qi - 1];
-  const it = list.find(x => !blobs.has(x.id) && x !== prev);
+  const it = list.find(x => !have(x) && x !== prev);
   if (it && !await grab(it)) graceUntil = Date.now() + 8000;
 }
 function prune() {
@@ -386,7 +606,7 @@ function playList(list, id) {
   fails = 0;
   plain = list;
   queue = opt.shuffle ? mix(list, id) : list.slice();
-  qi = id ? queue.findIndex(x => x.id === id) : 0;
+  qi = id ? queue.findIndex(x => x.id === id) : off() ? Math.max(0, queue.findIndex(have)) : 0;
   const half = id && current().kind === 'video' ? store.get('pos', {})[id] : 0;
   start();
   if (half && valid()) {   // 從頭播，但提醒上次看到哪裡
@@ -407,13 +627,14 @@ const source = it => blobs.get(it.id) || `${HERE}media/${encodeURIComponent(it.i
 function start(at, now, keep) {
   const it = current();
   if (!it) return;
-  if (document.hidden && !now && !blobs.has(it.id) && it.size <= BIG && valid() && onAir && !el.paused) return waitThenSwitch(it, at);
+  if (document.hidden && !now && !blobs.has(it.id) && it.size <= BIG && (valid() || saved.has(it.id)) && onAir && !el.paused) return waitThenSwitch(it, at);
   hold = '';
   clearTimeout(skipTimer);
   wantPlay = true;
   if (!keep) { $('resumeBar').hidden = true; offer = 0; }
-  if (!valid() && !blobs.has(it.id)) { startAt = at ?? 0; paint(); saveLast(); return needLogin(); }
-  if (!blobs.has(it.id) && (!navigator.serviceWorker?.controller || (it.size <= WHOLE && !now))) {   // 先整首抓好再播
+  if (navigator.onLine === false && !have(it)) { el.pause(); wantPlay = false; startAt = at ?? 0; paint(); return toast('沒有網路，這首還沒下載'); }
+  if (!valid() && !have(it)) { startAt = at ?? 0; paint(); saveLast(); return needLogin(); }
+  if (!blobs.has(it.id) && (saved.has(it.id) || !navigator.serviceWorker?.controller || (it.size <= WHOLE && !now))) {   // 先整首抓好再播
     note('load ' + Math.round(it.size / 1e6) + 'MB');
     loading = it.id;
     loadAt = at;
@@ -469,13 +690,16 @@ function step(d, auto) {
   if (!queue.length) return;
   if (auto && opt.loop === 'one') return start(0);
   rescues = 0; retried = '';
-  let n = qi + d;
-  if (n >= queue.length) {
-    if (auto && opt.loop === 'off') { wantPlay = false; el.pause(); seekTo(0); paint(); return; }
-    if (opt.shuffle) queue = mix(queue);
-    n = 0;
-  }
-  if (n < 0) n = queue.length - 1;
+  let n = qi, left = queue.length;
+  do {                             // 沒有網路時，跳過沒下載的
+    n += d;
+    if (n >= queue.length) {
+      if (auto && opt.loop === 'off') { wantPlay = false; el.pause(); seekTo(0); paint(); return; }
+      if (opt.shuffle) queue = mix(queue);
+      n = 0;
+    }
+    if (n < 0) n = queue.length - 1;
+  } while (off() && !have(queue[n]) && --left > 0);
   qi = n;
   start(0);
 }
@@ -485,17 +709,22 @@ function toggle() {
   if (loading) { loading = ''; wantPlay = false; setBusy('media', ''); return paint(); }
   if (onAir !== current().id && onAir && el.getAttribute('src')) { hold = ''; return start(0, true); }
   if (!el.getAttribute('src') || el.dataset.quiet || el.error) { unlock(); return start(startAt); }
-  if (el.paused) { if (!valid()) { startAt = el.currentTime; return needLogin(); } wantPlay = true; el.play().catch(() => {}); }
+  if (el.paused) { if (!valid() && !have(current())) { startAt = el.currentTime; return needLogin(); } wantPlay = true; el.play().catch(() => {}); }
   else { wantPlay = false; el.pause(); }
 }
 async function failed() {
   const it = current(), at = position();
   startAt = at;
-  if (!valid()) return needLogin();
+  if (!valid() && !have(it) && !queue.some(x => saved.has(x.id))) return needLogin();
   try { await drive('about', { fields: 'user(emailAddress)' }); }
   catch (e) {
     if (e instanceof NeedLogin) return needLogin();
-    if (e instanceof TypeError) { wantPlay = false; paint(); return toast('網路中斷了，連線後再按播放'); }
+    if (e instanceof TypeError) {
+      netDown = true;
+      render();
+      if (current() === it && queue.some(x => x !== it && saved.has(x.id))) { toast('沒有網路，改播已下載的'); return step(1, true); }
+      wantPlay = false; paint(); return toast('網路中斷了，連線後再按播放');
+    }
   }
   if (current() !== it) return;
   if (retried !== it.id) {       // 串流失敗就整首抓下來再試一次
@@ -531,7 +760,7 @@ for (const m of [video, audio]) {
     if (wrapped()) return finish();
     lastT = m.currentTime;
     if (navigator.mediaSession?.setPositionState && isFinite(m.duration)) try { navigator.mediaSession.setPositionState({ duration: m.duration, position: Math.min(m.currentTime, m.duration), playbackRate: speed }); } catch {}
-    if (SERVER && !valid(6e5)) renew();
+    if (SERVER && !valid(6e5) && navigator.onLine !== false && Date.now() - renewTry > 30000) { renewTry = Date.now(); renew(); }
     if (m.currentTime > 1.5) preload();
     drawTime();
     if (offer && el.currentTime > 12) { offer = 0; $('resumeBar').hidden = true; }
@@ -574,6 +803,7 @@ function parseLrc(text) {
 const lrcs = new Map();
 async function getLrc(id) {
   if (lrcs.has(id)) return lrcs.get(id);
+  for (const m of saved.values()) if (m.it.lrc === id && m.lines) return m.lines;
   if (!valid(0)) await renew();
   const r = await fetch(`${API}/files/${encodeURIComponent(id)}?alt=media&supportsAllDrives=true`, { headers: { Authorization: 'Bearer ' + token?.access } });
   if (!r.ok) throw new Error(r.status);
@@ -812,6 +1042,7 @@ async function autoRenew() {
 }
 setInterval(() => {
   if ($('app').hidden || !token) return;
+  if (netDown && !document.hidden) drive('about', { fields: 'user(emailAddress)' }).then(() => $('search').value ? render() : openPath(path)).catch(() => {});
   if (SERVER) { if (!valid(6e5) && navigator.onLine !== false) renew(); return; }
   const left = Math.ceil((token.exp - Date.now()) / 60000);
   if (left <= 10 && left > 0) { $('renewText').textContent = `登入再 ${left} 分鐘到期`; $('renewBar').hidden = false; }
@@ -832,13 +1063,13 @@ $('resumeBtn').onclick = () => {
   offer = 0;
   $('resumeBar').hidden = true;
 };
-$('menuBtn').onclick = () => { $('showLyrics').checked = opt.lyrics; $('account').textContent = SERVER ? '用通關密碼登入，會自動續期' : store.get('mail', '') && '目前帳號：' + store.get('mail', ''); $('folderError').hidden = true; $('menu').showModal(); };
+$('menuBtn').onclick = () => { $('showLyrics').checked = opt.lyrics; $('dlInfo').textContent = savedText(); $('dlClear').hidden = !saved.size; $('account').textContent = SERVER ? '用通關密碼登入，會自動續期' : store.get('mail', '') && '目前帳號：' + store.get('mail', ''); $('folderError').hidden = true; $('menu').showModal(); };
 for (const [n, m] of [['a', audio], ['v', video]])
   for (const t of ['play', 'pause', 'playing', 'waiting', 'stalled', 'error', 'ended', 'seeking'])
     m.addEventListener(t, () => note(`${n}.${t} ${m.currentTime.toFixed(1)} rs${m.readyState}${m.error ? ' e' + m.error.code : ''}`));
 document.addEventListener('visibilitychange', () => note(document.hidden ? 'HIDDEN' : 'VISIBLE'));
 $('copyLog').onclick = async () => {
-  const t = ['v13 ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size}`, ...logs].join('\n');
+  const t = ['v14 ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size}`, ...logs].join('\n');
   try { await navigator.clipboard.writeText(t); toast('已複製，貼給 Claude 就可以'); } catch { toast('複製失敗，請再按一次'); }
 };
 $('closeMenu').onclick = () => $('menu').close();
@@ -864,6 +1095,8 @@ $('logout').onclick = async () => {
   hold = onAir = '';
   el.pause(); queue = []; qi = -1; token = null;
   await kv('readwrite', s => s.delete('token'));
+  stopDl();
+  await box('readwrite', ['lists'], t => t.objectStore('lists').clear()).catch(() => {});
   for (const k of ['last', 'path', 'home', 'mail', 'pos', 'key']) store.del(k);
   location.replace(HERE);
 };
@@ -907,11 +1140,13 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) { sav
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   let err = '';
   try { err = await takeRedirect(); if (!token) token = await kv('readonly', s => s.get('token')); } catch { err = err || '這個瀏覽器不能儲存登入資料，請關閉無痕模式。'; }
+  await loadSaved();
   if (SERVER) {
     $('passForm').hidden = false;
     $('loginBtn').hidden = $('resetBtn').hidden = $('renew2').hidden = true;
     $('loginNote').textContent = '輸入通關密碼就能聽，不用登入 Google。';
     if (!store.get('key', '')) { token = null; return show('login'); }
+    if (saved.size) return boot();          // 有下載的歌就先打開，連線在背後做
     if (!valid(60000) && !await renew() && renewWhy === 'denied') { token = null; err = whyText(); show('login'); $('loginError').textContent = err; $('loginError').hidden = false; return; }
     return boot();
   }

@@ -34,6 +34,13 @@ header{position:sticky;top:0;z-index:2;background:var(--bg);padding-top:env(safe
 ul{list-style:none;margin:0;padding:0}
 #list button{display:flex;align-items:center;gap:12px;width:100%;min-height:58px;padding:8px 4px;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0;background:none;white-space:normal}
 #list svg{flex:none;width:24px;height:24px;fill:none;stroke:var(--mute);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+#list li{display:flex;align-items:stretch}
+#list li>button:first-child{flex:1;min-width:0}
+#list .dl{flex:none;width:56px;justify-content:center;padding:0;color:var(--mute);font-size:13px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#list .dl.ok svg{stroke:var(--acc);stroke-width:2.4}
+#list .off>button:first-child{opacity:.4}
+.under{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0 12px}
+#dlAll{min-height:40px;padding:0 12px;font-size:14px;color:var(--acc);font-variant-numeric:tabular-nums}#dlAll:disabled{border-color:transparent;background:none;color:var(--mute);padding:0}
 #list .t{flex:1;min-width:0;overflow-wrap:anywhere}
 #list small{display:block;color:var(--mute);font-size:13px}
 #list .on{color:var(--acc);font-weight:600}#list .on svg{stroke:var(--acc)}
