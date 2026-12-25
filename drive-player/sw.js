@@ -1,7 +1,7 @@
 /* 把 <video>/<audio> 的請求轉給 Google Drive，並加上登入憑證，達成邊播邊載。 */
 importScripts('config.js');
 const API = (self.PLAYER_CONFIG && self.PLAYER_CONFIG.api) || 'https://www.googleapis.com/drive/v3';
-const SHELL = 'shell-v6';
+const SHELL = 'shell-v7';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'config.js', 'manifest.webmanifest', 'icon-192.png'];
 
 self.addEventListener('install', e => {
@@ -51,6 +51,7 @@ function openLive(id, size) {
       }
       L.size = L.got;
       L.done = true;
+      setTimeout(() => { if (live === L) live = null; }, 60000);   // 頁面已存好整首，這裡就放掉
     } catch (e) { L.fail = e; if (live === L) live = null; }
     wake();
   })();

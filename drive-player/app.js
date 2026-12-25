@@ -164,13 +164,65 @@ const opt = { shuffle: store.get('shuffle', false), loop: store.get('loop', 'off
 let queue = [], qi = -1, el = audio, startAt = 0, fails = 0, unlocked = false, wantPlay = false, skipTimer = 0, offer = 0;
 const current = () => queue[qi];
 const clock = s => { s = Math.floor(s || 0); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = String(s % 60).padStart(2, '0'); return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`; };
-// iPhone 鎖屏時只准 <audio> 出聲，所以螢幕關著時影片也改用 audio 播
-const elFor = it => it.kind === 'video' && !opt.audioOnly && !document.hidden ? video : audio;
+/* 聲音永遠由 audio 播，video 一律靜音、只負責畫面。
+   鎖屏時 iPhone 只會停掉畫面，聲音那條完全不動，所以不會停頓。 */
+video.muted = true;
+const hasPicture = () => current()?.kind === 'video' && !opt.audioOnly;
+let lastJump = 0, awake = null;
+function picture(fresh) {
+  const on = hasPicture();
+  $('videoBox').hidden = !on;
+  if (!on) {
+    setFull(false);
+    if (video.getAttribute('src')) { video.pause(); video.removeAttribute('src'); video.load(); }
+    video.dataset.id = '';
+    return keepAwake();
+  }
+  if (document.hidden) return;
+  const it = current();
+  if (video.dataset.id !== it.id || video.error || (fresh && blobs.has(it.id) && !video.src.startsWith('blob:'))) {
+    if (!blobs.has(it.id) && !valid()) return;
+    video.dataset.id = it.id;
+    video.muted = true;
+    video.src = source(it);
+  }
+  lastJump = 0;
+  sync();
+}
+function sync() {       // 讓畫面跟上聲音
+  keepAwake();
+  if (document.hidden || !hasPicture() || video.dataset.id !== current().id || !video.getAttribute('src')) return;
+  const moving = wantPlay && !audio.paused && audio.readyState > 2 && Date.now() - tickAt < 700;
+  const gap = audio.currentTime - video.currentTime;
+  if (video.readyState > 0 && !video.seeking && Math.abs(gap) > (moving ? .35 : .15) && Date.now() - lastJump > 1500) {
+    lastJump = Date.now();
+    video.playbackRate = 1;
+    video.currentTime = Math.min(audio.currentTime + (moving ? .12 : 0), video.duration || 1e9);
+  } else if (moving) {
+    const rate = Math.abs(gap) < .04 ? 1 : 1 + Math.max(-.12, Math.min(.12, gap * .6));
+    if (Math.abs(video.playbackRate - rate) > .01) video.playbackRate = rate;
+  }
+  if (moving && video.paused) video.play().catch(() => {});
+  if (!moving && !video.paused) video.pause();
+}
+setInterval(sync, 250);
+async function keepAwake() {   // 靜音影片不會讓螢幕保持亮著，看影片時自己要求
+  const want = !document.hidden && hasPicture() && wantPlay && !audio.paused;
+  if (!navigator.wakeLock || want === !!awake) return;
+  if (!want) { const w = awake; awake = null; if (w !== 'asking') w.release?.().catch(() => {}); return; }
+  awake = 'asking';
+  try {
+    const w = await navigator.wakeLock.request('screen');
+    if (awake !== 'asking') return void w.release();
+    awake = w;
+    w.addEventListener('release', () => { if (awake === w) awake = null; });
+  } catch { setTimeout(() => { if (awake === 'asking') awake = null; }, 15000); }
+}
 /* iPhone 在歌曲「自然播完」時會收回播放權，鎖屏時下一首就起不來。
    所以讓元件一直循環，偵測到跳回開頭的瞬間換歌，權限就不會斷。 */
-video.loop = audio.loop = true;
+audio.loop = true;
 let lastT = 0, manualAt = 0, stuckAt = 0, stuckT = -1, rescues = 0, tickT = -1, tickAt = 0;
-const seekTo = t => { manualAt = Date.now(); lastT = t; el.currentTime = t; };
+const seekTo = t => { manualAt = Date.now(); lastT = t; el.currentTime = t; lastJump = 0; };
 const position = () => startAt || el.currentTime || 0;
 function wrapped() {
   const d = el.duration, t = el.currentTime;
@@ -183,7 +235,7 @@ function finish() {
   if (opt.loop !== 'one') step(1, true);
 }
 /* 把正在播的和下一首整首抓好，鎖屏、換歌、斷線時就不必等網路 */
-const blobs = new Map(), BIG = 2.2e8, TEE = 9e7;   // 超過 TEE 的大檔不在轉接程式裡存，避免記憶體不夠
+const blobs = new Map(), BIG = 2.2e8, TEE = BIG;
 let grabbing = null, retried = '';
 const nextItem = () => opt.loop === 'one' ? null : qi + 1 < queue.length ? queue[qi + 1] : opt.loop === 'all' && !opt.shuffle ? queue[0] : null;
 function grab(it) {
@@ -272,20 +324,15 @@ function start(at) {
     paint();
     return void grab(it).then(ok => { if (current() !== it) return; if (ok || navigator.serviceWorker?.controller) start(at); else { wantPlay = false; paint(); toast('載入失敗，請再按一次播放'); } });
   }
-  const nextEl = elFor(it), other = nextEl === video ? audio : video;
-  if (el === nextEl) el.pause();
-  el = nextEl;
+  el.pause();
   lastT = 0; tickT = -1; tickAt = Date.now(); stuckT = -1; stuckAt = Date.now();
   delete el.dataset.quiet;
   startAt = at ?? 0;
-  $('videoBox').hidden = el !== video;
-  if (el !== video) setFull(false);
   setBusy('media', `載入中…\n${title(it)}`);
   if (!blobs.has(it.id) && it.size <= TEE) grab(it);   // 先開始下載，播放直接讀同一份
   el.src = source(it);
   el.play().catch(e => { if (e.name === 'NotAllowedError' && !document.hidden) { wantPlay = false; paint(); toast('請按播放鍵開始'); } });
-  other.pause();
-  if (other.getAttribute('src')) { other.removeAttribute('src'); other.load(); }
+  picture(true);
   prune();
   paint();
   render();
@@ -338,9 +385,9 @@ for (const m of [video, audio]) {
     startAt = 0;
   }));
   m.addEventListener('waiting', mine(() => { if (!busy.media) setBusy('media', '緩衝中…'); }));
-  m.addEventListener('playing', mine(() => { setBusy('media', ''); fails = 0; wantPlay = true; paint(); mediaKeys(); }));
+  m.addEventListener('playing', mine(() => { setBusy('media', ''); fails = 0; wantPlay = true; paint(); mediaKeys(); sync(); }));
   m.addEventListener('seeking', mine(() => { if (wrapped()) finish(); }));
-  m.addEventListener('pause', mine(() => { saveLast(); paint(); }));
+  m.addEventListener('pause', mine(() => { saveLast(); paint(); sync(); }));
   m.addEventListener('ended', mine(finish));
   m.addEventListener('error', mine(failed));
   m.addEventListener('timeupdate', mine(() => {
@@ -421,12 +468,10 @@ mediaKeys();
 try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
 
 /* ---------- 鎖屏與解鎖 ---------- */
-function screenOff() {   // 影片 → 改用聲音接著播
-  if (current() && wantPlay && el === video) start(position());
-}
-function screenOn() {    // 解鎖 → 換回影片；停住了就自動接著播
-  if (!current() || !wantPlay) return;
-  if (el !== elFor(current())) return start(position());
+function screenOn() {    // 解鎖：聲音不動，只把畫面接回來；聲音真的停了才重播
+  if (!current()) return;
+  picture();
+  if (!wantPlay) return;
   stuckAt = Date.now() - 9000;
   if (el.paused) el.play().catch(() => {});
 }
@@ -536,7 +581,7 @@ $('menuBtn').onclick = () => { $('audioOnly').checked = opt.audioOnly; $('accoun
 $('closeMenu').onclick = () => $('menu').close();
 $('audioOnly').onchange = e => {
   opt.audioOnly = e.target.checked; store.set('audioOnly', opt.audioOnly);
-  if (current()?.kind === 'video' && el.getAttribute('src') && !el.paused) start(el.currentTime);
+  if (current()?.kind === 'video' && el.getAttribute('src')) picture();
 };
 $('setHere').onclick = () => { const f = path[path.length - 1]; store.set('home', f); $('menu').close(); openPath([f]); toast(`首頁設成「${f.name}」`); };
 $('folderForm').onsubmit = async e => {
@@ -578,7 +623,7 @@ document.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => {
 function show(id) { setBusy('page', ''); for (const p of ['setup', 'login', 'app']) $(p).hidden = p !== id; }
 addEventListener('pagehide', saveLast);
 addEventListener('pageshow', e => { if (e.persisted) setBusy('page', ''); });
-document.addEventListener('visibilitychange', () => { if (document.hidden) { saveLast(); screenOff(); } else screenOn(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) { saveLast(); keepAwake(); } else screenOn(); });
 
 /* ---------- 啟動 ---------- */
 (async () => {
