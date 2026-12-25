@@ -23,6 +23,7 @@ input:not([type=checkbox]):not([type=range]){width:100%;min-height:46px;padding:
 header{position:sticky;top:0;z-index:2;background:var(--bg);padding-top:env(safe-area-inset-top);border-bottom:1px solid var(--line)}
 .bar{display:flex;align-items:center;max-width:760px;margin:auto;padding:4px 8px}
 .bar h1{flex:1;min-width:0;font-size:19px;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#upBtn[hidden]+h1{margin-left:8px}
 #videoBox{background:#000}#video{display:block;width:100%;max-height:46vh;aspect-ratio:16/9;margin:auto;background:#000}
 @media (orientation:landscape) and (max-height:500px){#video{max-height:calc(100vh - 215px)}}
 .notice{display:flex;align-items:center;gap:12px;padding:8px 16px;background:var(--warn);font-size:15px}

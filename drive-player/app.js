@@ -102,7 +102,7 @@ async function drive(path, params, again) {
     const j = await r.json().catch(() => ({}));
     const why = j.error?.errors?.[0]?.reason || '';
     if (/accessNotConfigured/i.test(why)) throw new Error('Google Drive API 還沒啟用。請到 Google Cloud 按「啟用」，等幾分鐘再試。');
-    if (r.status === 404) throw new Error('找不到這個資料夾，或目前的帳號沒有權限。');
+    if (r.status === 404) throw new Error(SERVER ? '播放器讀不到這個資料夾。請先在 Drive 把它分享給 music-reader 帳號（檢視者），再試一次。' : '找不到這個資料夾，或目前的帳號沒有權限。');
     throw new Error(`Google Drive 回應錯誤（${r.status}），請稍後再試。`);
   }
   return r.json();
@@ -149,7 +149,7 @@ async function openPath(p) {
   items = [];
   $('search').value = '';
   $('folderName').textContent = cur.name;
-  $('upBtn').disabled = p.length < 2;
+  $('upBtn').hidden = p.length < 2;
   render();
   $('status').textContent = '讀取中…';
   setBusy('list', '讀取資料夾…');
@@ -167,6 +167,21 @@ async function openPath(p) {
     if (e instanceof NeedLogin) { $('status').textContent = '要重新登入才能讀取檔案。'; return needLogin(); }
     $('status').textContent = e instanceof TypeError ? '連不上網路，請檢查連線後再試。' : e.message;
   } finally { if (no === loadNo) setBusy('list', ''); }
+}
+/* 分享了好幾個資料夾時才需要回總表；只有一個就不顯示箭頭 */
+async function addRoot() {
+  if (!SERVER) return;
+  try {
+    const got = await listFolder(ROOT.id), me = got.find(x => x.id === path[0].id);
+    if (me && me.name !== path[0].name) {   // 在 Drive 改了資料夾名稱，標題跟著換
+      path[0] = { id: me.id, name: me.name };
+      $('folderName').textContent = path[path.length - 1].name;
+      store.set('path', path);
+    }
+    if (path[0].id === ROOT.id || (got.length === 1 && got[0].id === path[0].id)) return;
+    path = [ROOT, ...path];
+    $('upBtn').hidden = false;
+  } catch {}
 }
 function render() {
   const q = $('search').value.trim().toLowerCase();
@@ -192,14 +207,14 @@ function render() {
 
 /* ---------- 播放 ---------- */
 const video = $('video'), audio = $('audio');
-const opt = { shuffle: store.get('shuffle', false), loop: store.get('loop', 'off'), audioOnly: store.get('audioOnly', false), lyrics: store.get('lyrics', true) };
+const opt = { shuffle: store.get('shuffle', false), loop: store.get('loop', 'off'), lyrics: store.get('lyrics', true) };
 let queue = [], qi = -1, el = audio, startAt = 0, fails = 0, unlocked = false, wantPlay = false, skipTimer = 0, offer = 0;
 const current = () => queue[qi];
 const clock = s => { s = Math.floor(s || 0); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = String(s % 60).padStart(2, '0'); return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`; };
 /* 聲音永遠由 audio 播，video 一律靜音、只負責畫面。
    鎖屏時 iPhone 只會停掉畫面，聲音那條完全不動，所以不會停頓。 */
 video.muted = true;
-const hasPicture = () => current()?.kind === 'video' && !opt.audioOnly;
+const hasPicture = () => current()?.kind === 'video';
 let lastJump = 0, awake = null, jumpGap = 1500, lead = .12, checkAt = 0, lastOp = 0;
 function picture(fresh) {
   const on = hasPicture();
@@ -817,22 +832,18 @@ $('resumeBtn').onclick = () => {
   offer = 0;
   $('resumeBar').hidden = true;
 };
-$('menuBtn').onclick = () => { $('audioOnly').checked = opt.audioOnly; $('showLyrics').checked = opt.lyrics; $('account').textContent = SERVER ? '用通關密碼登入，會自動續期' : store.get('mail', '') && '目前帳號：' + store.get('mail', ''); $('folderError').hidden = true; $('menu').showModal(); };
+$('menuBtn').onclick = () => { $('showLyrics').checked = opt.lyrics; $('account').textContent = SERVER ? '用通關密碼登入，會自動續期' : store.get('mail', '') && '目前帳號：' + store.get('mail', ''); $('folderError').hidden = true; $('menu').showModal(); };
 for (const [n, m] of [['a', audio], ['v', video]])
   for (const t of ['play', 'pause', 'playing', 'waiting', 'stalled', 'error', 'ended', 'seeking'])
     m.addEventListener(t, () => note(`${n}.${t} ${m.currentTime.toFixed(1)} rs${m.readyState}${m.error ? ' e' + m.error.code : ''}`));
 document.addEventListener('visibilitychange', () => note(document.hidden ? 'HIDDEN' : 'VISIBLE'));
 $('copyLog').onclick = async () => {
-  const t = ['v12 ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size}`, ...logs].join('\n');
+  const t = ['v13 ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size}`, ...logs].join('\n');
   try { await navigator.clipboard.writeText(t); toast('已複製，貼給 Claude 就可以'); } catch { toast('複製失敗，請再按一次'); }
 };
 $('closeMenu').onclick = () => $('menu').close();
-$('audioOnly').onchange = e => {
-  opt.audioOnly = e.target.checked; store.set('audioOnly', opt.audioOnly);
-  if (current()?.kind === 'video' && el.getAttribute('src')) picture();
-};
 $('showLyrics').onchange = e => { opt.lyrics = e.target.checked; store.set('lyrics', opt.lyrics); lyrics(); };
-$('setHere').onclick = () => { const f = path[path.length - 1]; store.set('home', f); $('menu').close(); openPath([f]); toast(`首頁設成「${f.name}」`); };
+$('setHere').onclick = () => { const f = path[path.length - 1]; store.set('home', f); $('menu').close(); openPath([f]); addRoot(); toast(`首頁設成「${f.name}」`); };
 $('folderForm').onsubmit = async e => {
   e.preventDefault();
   const v = $('folderInput').value.trim();
@@ -843,7 +854,7 @@ $('folderForm').onsubmit = async e => {
     const f = await drive('files/' + id, { fields: 'id,name,mimeType', supportsAllDrives: true });
     if (f.mimeType !== FOLDER) return bad('這是檔案，不是資料夾。');
     const home = { id: f.id, name: f.name };
-    store.set('home', home); $('folderInput').value = ''; $('menu').close(); openPath([home]);
+    store.set('home', home); $('folderInput').value = ''; $('menu').close(); openPath([home]); addRoot();
   } catch (err) {
     if (err instanceof NeedLogin) { $('menu').close(); return needLogin(); }
     bad(err instanceof TypeError ? '連不上網路，請稍後再試。' : err.message);
@@ -926,6 +937,7 @@ function boot() {
   const home = store.get('home', ROOT);
   const p = store.get('path', null);
   const go = p?.length ? p : [home];
-  openPath(SERVER && go[0].id !== ROOT.id ? [ROOT, ...go] : go);   // 分享了好幾個資料夾時，按左上角能回到總表
+  openPath(SERVER && go.length > 1 && go[0].id === ROOT.id ? go.slice(1) : go);
+  addRoot();
   if (!SERVER && !store.get('mail', '')) drive('about', { fields: 'user(emailAddress)' }).then(j => store.set('mail', j.user.emailAddress)).catch(() => {});
 }
