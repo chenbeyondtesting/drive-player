@@ -627,9 +627,23 @@ function lyFull(on) {
 }
 $('lyFs').onclick = () => lyFull(!document.body.classList.contains('lyfull'));
 const LYSIZE = [18, 22, 27, 33];
-function lySize(n) { opt.lySize = n % LYSIZE.length; store.set('lySize', opt.lySize); $('lyrics').style.fontSize = LYSIZE[opt.lySize] + 'px'; if (LY.lines.length) center(true); }
+function lySize(n) {
+  const max = LYSIZE.length - 1;
+  opt.lySize = n = Math.max(0, Math.min(max, n));
+  store.set('lySize', n);
+  $('lyrics').style.fontSize = LYSIZE[n] + 'px';
+  $('lySmall').disabled = n === 0;
+  $('lyBig').disabled = n === max;
+  if (LY.lines.length) center(true);
+}
+function lyResize(d) {
+  lySize(opt.lySize + d);
+  const n = opt.lySize, max = LYSIZE.length - 1;
+  toast(`字體 ${n + 1} / ${max + 1}${n === max ? '，已經最大' : n === 0 ? '，已經最小' : ''}`);
+}
 lySize(store.get('lySize', 1));
-$('lySize').onclick = () => lySize(opt.lySize + 1);
+$('lySmall').onclick = () => lyResize(-1);
+$('lyBig').onclick = () => lyResize(1);
 addEventListener('resize', () => { if (!$('lyricBox').hidden) lyFull(document.body.classList.contains('lyfull')); });
 
 /* ---------- 播放列 ---------- */
@@ -809,7 +823,7 @@ for (const [n, m] of [['a', audio], ['v', video]])
     m.addEventListener(t, () => note(`${n}.${t} ${m.currentTime.toFixed(1)} rs${m.readyState}${m.error ? ' e' + m.error.code : ''}`));
 document.addEventListener('visibilitychange', () => note(document.hidden ? 'HIDDEN' : 'VISIBLE'));
 $('copyLog').onclick = async () => {
-  const t = ['v11 ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size}`, ...logs].join('\n');
+  const t = ['v12 ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size}`, ...logs].join('\n');
   try { await navigator.clipboard.writeText(t); toast('已複製，貼給 Claude 就可以'); } catch { toast('複製失敗，請再按一次'); }
 };
 $('closeMenu').onclick = () => $('menu').close();

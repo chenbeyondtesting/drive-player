@@ -78,8 +78,8 @@ body.full #vSeek{flex:1;min-width:0;height:44px;pointer-events:auto;accent-color
 #lyrics p{margin:0;color:#b4c6bd;font-size:16px}
 #lyricBox.none #lyrics{height:56px;padding:15px 56px;-webkit-mask:none;mask:none}
 #lyricBox.none .lybtn{display:none}
-.lybtn{position:absolute;right:4px;bottom:4px;display:grid;gap:4px}.lybtn .icon{width:44px;height:44px;background:#0006;color:#fff;font-size:18px}
-@media (orientation:landscape) and (max-height:500px){#lyrics{height:max(110px,calc(100vh - 215px));padding-block:12vh}}
+.lybtn{position:absolute;right:4px;bottom:4px;display:grid;gap:4px}.lybtn .icon{width:44px;height:44px;background:#0009;color:#fff;font-size:15px}.lybtn .icon:disabled{opacity:1;background:#0004;color:#fff5}
+@media (orientation:landscape) and (max-height:500px){#lyrics{height:max(110px,calc(100vh - 215px));padding-block:12vh}.lybtn{grid-auto-flow:column}}
 body.lyfull{overflow:hidden}
 body.lyfull header{position:fixed;inset:0;display:flex;flex-direction:column;border:0;background:#10241c;padding-bottom:var(--foot)}
 body.lyfull .bar{display:none}
