@@ -183,18 +183,27 @@ function finish() {
   if (opt.loop !== 'one') step(1, true);
 }
 /* 把正在播的和下一首整首抓好，鎖屏、換歌、斷線時就不必等網路 */
-const blobs = new Map(), BIG = 9e7;
+const blobs = new Map(), BIG = 2.2e8, TEE = 9e7;   // 超過 TEE 的大檔不在轉接程式裡存，避免記憶體不夠
 let grabbing = null, retried = '';
 const nextItem = () => opt.loop === 'one' ? null : qi + 1 < queue.length ? queue[qi + 1] : opt.loop === 'all' && !opt.shuffle ? queue[0] : null;
-async function grab(it) {
-  if (blobs.has(it.id)) return true;
+function grab(it) {
+  if (blobs.has(it.id)) return Promise.resolve(true);
+  if (grabbing?.id === it.id) return grabbing.result;
+  const p = fetchWhole(it);
+  if (grabbing?.id === it.id) grabbing.result = p;
+  return p;
+}
+async function fetchWhole(it) {
   if (it.size > BIG || !valid()) return false;
   grabbing?.stop.abort();
   const job = grabbing = { id: it.id, stop: new AbortController() };
   try {
-    const r = await fetch(`${API}/files/${encodeURIComponent(it.id)}?alt=media&supportsAllDrives=true`, { headers: { Authorization: 'Bearer ' + token.access }, signal: job.stop.signal });
+    const tee = it.id === current()?.id && it.size && it.size <= TEE && navigator.serviceWorker?.controller;
+    const r = await (tee ? fetch(`${source(it)}&whole=1`, { signal: job.stop.signal })
+      : fetch(`${API}/files/${encodeURIComponent(it.id)}?alt=media&supportsAllDrives=true`, { headers: { Authorization: 'Bearer ' + token.access }, signal: job.stop.signal }));
     if (!r.ok) throw new Error(r.status);
     const b = await r.blob();
+    if (it.size && b.size !== it.size) throw new Error('size');
     if (current()?.id !== it.id && nextItem()?.id !== it.id) return false;
     blobs.set(it.id, URL.createObjectURL(b));
     return true;
@@ -209,7 +218,7 @@ function ahead() {
 }
 async function preload() {
   if (!current() || grabbing || Date.now() < graceUntil) return;
-  if (!blobs.has(current().id) && ahead() < 15 && el.currentTime < 25) return;   // 先讓正在播的緩衝夠，不搶頻寬
+  if (!blobs.has(current().id) && current().size > TEE && ahead() < 15 && el.currentTime < 25) return;   // 先讓正在播的緩衝夠，不搶頻寬
   const it = [current(), nextItem()].find(x => x && !blobs.has(x.id) && x.size <= BIG);
   if (it && !await grab(it)) graceUntil = Date.now() + 8000;
 }
@@ -272,6 +281,7 @@ function start(at) {
   $('videoBox').hidden = el !== video;
   if (el !== video) setFull(false);
   setBusy('media', `載入中…\n${title(it)}`);
+  if (!blobs.has(it.id) && it.size <= TEE) grab(it);   // 先開始下載，播放直接讀同一份
   el.src = source(it);
   el.play().catch(e => { if (e.name === 'NotAllowedError' && !document.hidden) { wantPlay = false; paint(); toast('請按播放鍵開始'); } });
   other.pause();
@@ -438,6 +448,7 @@ setInterval(() => {      // 卡住 12 秒沒動就重新連線
   stuckAt = Date.now();
   if (++rescues > 3) { rescues = 0; wantPlay = false; el.pause(); paint(); return toast('連線一直不順，請稍後再按播放'); }
   const it = current();
+  if (rescues > 1 && grabbing) { grabbing.stop.abort(); grabbing = null; }
   grab(it).then(() => { if (current() === it && wantPlay) start(position()); });
 }, 1000);
 const offline = () => navigator.onLine === false;

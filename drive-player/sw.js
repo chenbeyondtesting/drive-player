@@ -1,7 +1,7 @@
 /* 把 <video>/<audio> 的請求轉給 Google Drive，並加上登入憑證，達成邊播邊載。 */
 importScripts('config.js');
 const API = (self.PLAYER_CONFIG && self.PLAYER_CONFIG.api) || 'https://www.googleapis.com/drive/v3';
-const SHELL = 'shell-v5';
+const SHELL = 'shell-v6';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'config.js', 'manifest.webmanifest', 'icon-192.png'];
 
 self.addEventListener('install', e => {
@@ -26,7 +26,64 @@ function readToken() {
   });
 }
 
+/* 正在播的歌只下載一次：邊收邊存，播放和「整首備用」都從這份拿 */
+let live = null;
+function openLive(id, size) {
+  if (live) live.stop.abort();
+  const L = live = { id, size, parts: [], got: 0, done: false, fail: null, type: '', waiters: [], stop: new AbortController() };
+  const wake = () => L.waiters.splice(0).forEach(f => f());
+  L.wait = () => new Promise(f => L.waiters.push(f));
+  L.finished = (async () => {
+    try {
+      const tok = await readToken();
+      if (!tok || tok.exp < Date.now()) throw new Error('login');
+      const up = await fetch(`${API}/files/${encodeURIComponent(id)}?alt=media&supportsAllDrives=true`, { headers: { Authorization: 'Bearer ' + tok.access }, signal: L.stop.signal });
+      if (!up.ok) throw new Error(up.status);
+      L.type = up.headers.get('Content-Type') || 'application/octet-stream';
+      wake();
+      const rd = up.body.getReader();
+      for (;;) {
+        const { done, value } = await rd.read();
+        if (done) break;
+        L.parts.push([L.got, value]);
+        L.got += value.length;
+        wake();
+      }
+      L.size = L.got;
+      L.done = true;
+    } catch (e) { L.fail = e; if (live === L) live = null; }
+    wake();
+  })();
+  return L;
+}
+function readLive(L, from, to) {
+  let pos = from, k = 0;
+  return new ReadableStream({
+    async pull(c) {
+      while (pos >= L.got && pos <= to && !L.done && !L.fail) await L.wait();
+      if (pos > to || (L.done && pos >= L.got)) return c.close();
+      if (pos >= L.got) return c.error(L.fail);
+      while (L.parts[k][0] + L.parts[k][1].length <= pos) k++;
+      const [at, buf] = L.parts[k], bit = buf.subarray(pos - at, Math.min(buf.length, to + 1 - at));
+      pos += bit.length;
+      c.enqueue(bit.slice());
+    },
+  });
+}
+async function fromLive(L, from, to, whole) {
+  while (!L.type && !L.fail) await L.wait();
+  if (!L.type) return null;
+  const h = { 'Content-Type': L.type, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store', 'Content-Length': String(to - from + 1) };
+  if (!whole) h['Content-Range'] = `bytes ${from}-${to}/${L.size}`;
+  return new Response(readLive(L, from, to), { status: whole ? 200 : 206, headers: h });
+}
+
 async function media(req, id, size) {
+  const L = live, m = /bytes=(\d+)-(\d*)/.exec(req.headers.get('Range') || '');
+  if (L && L.id === id && m && +m[1] < L.size && +m[1] <= L.got + 1e6) {
+    const r = await fromLive(L, +m[1], m[2] ? Math.min(+m[2], L.size - 1) : L.size - 1);
+    if (r) return r;
+  }
   const tok = await readToken();
   if (!tok || tok.exp < Date.now()) return new Response('login', { status: 401 });
   const range = req.headers.get('Range');
@@ -56,6 +113,13 @@ self.addEventListener('fetch', e => {
   const base = new URL(self.registration.scope).pathname;
   if (!u.pathname.startsWith(base)) return;
   const rest = u.pathname.slice(base.length);
+  if (rest.startsWith('media/') && u.searchParams.has('whole')) {
+    const size = +u.searchParams.get('size'), L = openLive(decodeURIComponent(rest.slice(6)), size);
+    e.request.signal.addEventListener('abort', () => L.stop.abort());
+    e.waitUntil(L.finished);
+    e.respondWith(fromLive(L, 0, size - 1, true).then(r => r || Response.error()));
+    return;
+  }
   if (rest.startsWith('media/')) {
     e.respondWith(media(e.request, decodeURIComponent(rest.slice(6)), +u.searchParams.get('size')).catch(() => Response.error()));
     return;
