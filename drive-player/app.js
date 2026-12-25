@@ -161,10 +161,57 @@ function render() {
 /* ---------- 播放 ---------- */
 const video = $('video'), audio = $('audio');
 const opt = { shuffle: store.get('shuffle', false), loop: store.get('loop', 'off'), audioOnly: store.get('audioOnly', false) };
-let queue = [], qi = -1, el = audio, startAt = 0, direct = false, fails = 0, unlocked = false, wantPlay = false, skipTimer = 0, offer = 0;
+let queue = [], qi = -1, el = audio, startAt = 0, fails = 0, unlocked = false, wantPlay = false, skipTimer = 0, offer = 0;
 const current = () => queue[qi];
 const clock = s => { s = Math.floor(s || 0); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = String(s % 60).padStart(2, '0'); return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`; };
-const elFor = it => it.kind === 'video' && !opt.audioOnly ? video : audio;
+// iPhone 鎖屏時只准 <audio> 出聲，所以螢幕關著時影片也改用 audio 播
+const elFor = it => it.kind === 'video' && !opt.audioOnly && !document.hidden ? video : audio;
+/* iPhone 在歌曲「自然播完」時會收回播放權，鎖屏時下一首就起不來。
+   所以讓元件一直循環，偵測到跳回開頭的瞬間換歌，權限就不會斷。 */
+video.loop = audio.loop = true;
+let lastT = 0, manualAt = 0, stuckAt = 0, stuckT = -1, rescues = 0;
+const seekTo = t => { manualAt = Date.now(); lastT = t; el.currentTime = t; };
+const position = () => startAt || el.currentTime || 0;
+function wrapped() {
+  const d = el.duration, t = el.currentTime;
+  if (!isFinite(d) || Date.now() - manualAt < 1000) return false;
+  return lastT > Math.min(3, d * .6) && d - lastT < 15 && t < Math.min(1.5, d * .3);
+}
+function finish() {
+  lastT = 0;
+  setPos(current(), 0);
+  if (opt.loop !== 'one') step(1, true);
+}
+/* 把正在播的和下一首整首抓好，鎖屏、換歌、斷線時就不必等網路 */
+const blobs = new Map(), BIG = 9e7;
+let grabbing = null, retried = '';
+const nextItem = () => opt.loop === 'one' ? null : qi + 1 < queue.length ? queue[qi + 1] : opt.loop === 'all' && !opt.shuffle ? queue[0] : null;
+async function grab(it) {
+  if (blobs.has(it.id)) return true;
+  if (it.size > BIG || !valid()) return false;
+  grabbing?.stop.abort();
+  const job = grabbing = { id: it.id, stop: new AbortController() };
+  try {
+    const r = await fetch(`${API}/files/${encodeURIComponent(it.id)}?alt=media&supportsAllDrives=true`, { headers: { Authorization: 'Bearer ' + token.access }, signal: job.stop.signal });
+    if (!r.ok) throw new Error(r.status);
+    const b = await r.blob();
+    if (current()?.id !== it.id && nextItem()?.id !== it.id) return false;
+    blobs.set(it.id, URL.createObjectURL(b));
+    return true;
+  } catch { return false; }
+  finally { if (grabbing === job) grabbing = null; }
+}
+let graceUntil = 0;
+async function preload() {
+  if (grabbing || Date.now() < graceUntil) return;
+  const it = [current(), nextItem()].find(x => x && !blobs.has(x.id) && x.size <= BIG);
+  if (it && !await grab(it)) graceUntil = Date.now() + 8000;
+}
+function prune() {
+  const keep = [current()?.id, nextItem()?.id];
+  for (const [id, url] of blobs) if (!keep.includes(id)) { URL.revokeObjectURL(url); blobs.delete(id); }
+  if (grabbing && !keep.includes(grabbing.id)) grabbing.stop.abort();
+}
 
 function mix(list, firstId) {
   const a = list.slice();
@@ -195,11 +242,7 @@ function unlock() {
   const wav = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
   for (const m of [video, audio]) { m.dataset.quiet = '1'; m.src = wav; m.play().catch(() => {}); }
 }
-function source(it) {
-  return !direct && navigator.serviceWorker?.controller
-    ? `${HERE}media/${encodeURIComponent(it.id)}?size=${it.size}`
-    : `${API}/files/${encodeURIComponent(it.id)}?${new URLSearchParams({ alt: 'media', supportsAllDrives: true, access_token: token.access })}`;
-}
+const source = it => blobs.get(it.id) || `${HERE}media/${encodeURIComponent(it.id)}?size=${it.size}`;
 function start(at) {
   const it = current();
   if (!it) return;
@@ -207,18 +250,27 @@ function start(at) {
   wantPlay = true;
   $('resumeBar').hidden = true;
   offer = 0;
-  if (!valid()) { startAt = at ?? 0; paint(); saveLast(); return needLogin(); }
+  if (!valid() && !blobs.has(it.id)) { startAt = at ?? 0; paint(); saveLast(); return needLogin(); }
+  if (!blobs.has(it.id) && !navigator.serviceWorker?.controller) {   // 第一次開啟，轉接程式還沒就緒
+    setBusy('media', `載入中…\n${title(it)}`);
+    startAt = at ?? 0;
+    paint();
+    return void grab(it).then(ok => { if (current() !== it) return; if (ok || navigator.serviceWorker?.controller) start(at); else { wantPlay = false; paint(); toast('載入失敗，請再按一次播放'); } });
+  }
   const nextEl = elFor(it), other = nextEl === video ? audio : video;
-  other.pause();
-  if (other.getAttribute('src')) { other.removeAttribute('src'); other.load(); }
+  if (el === nextEl) el.pause();
   el = nextEl;
+  lastT = 0; stuckT = -1; stuckAt = Date.now();
   delete el.dataset.quiet;
   startAt = at ?? 0;
   $('videoBox').hidden = el !== video;
   if (el !== video) setFull(false);
   setBusy('media', `載入中…\n${title(it)}`);
   el.src = source(it);
-  el.play().catch(e => { if (e.name === 'NotAllowedError') { wantPlay = false; paint(); toast('請按播放鍵開始'); } });
+  el.play().catch(e => { if (e.name === 'NotAllowedError' && !document.hidden) { wantPlay = false; paint(); toast('請按播放鍵開始'); } });
+  other.pause();
+  if (other.getAttribute('src')) { other.removeAttribute('src'); other.load(); }
+  prune();
   paint();
   render();
   saveLast();
@@ -226,9 +278,10 @@ function start(at) {
 function step(d, auto) {
   if (!queue.length) return;
   if (auto && opt.loop === 'one') return start(0);
+  rescues = 0; retried = '';
   let n = qi + d;
   if (n >= queue.length) {
-    if (auto && opt.loop === 'off') { wantPlay = false; paint(); return; }
+    if (auto && opt.loop === 'off') { wantPlay = false; el.pause(); seekTo(0); paint(); return; }
     if (opt.shuffle) queue = mix(queue);
     n = 0;
   }
@@ -243,7 +296,7 @@ function toggle() {
   else { wantPlay = false; el.pause(); }
 }
 async function failed() {
-  const it = current(), at = el.currentTime || startAt;
+  const it = current(), at = position();
   startAt = at;
   if (!valid()) return needLogin();
   try { await drive('about', { fields: 'user(emailAddress)' }); }
@@ -252,26 +305,33 @@ async function failed() {
     if (e instanceof TypeError) { wantPlay = false; paint(); return toast('網路中斷了，連線後再按播放'); }
   }
   if (current() !== it) return;
-  if (!direct) { direct = true; return start(at); }       // 換另一種連線方式再試一次
-  direct = false;
+  if (retried !== it.id) {       // 串流失敗就整首抓下來再試一次
+    retried = it.id;
+    if (!blobs.has(it.id)) { await grab(it); if (current() === it) start(at); return; }
+  }
   if (++fails >= Math.min(3, queue.length)) { wantPlay = false; paint(); return toast('連續幾個檔案都播不了，先停在這裡'); }
   toast(`「${title(it)}」播不了，換下一個`);
-  skipTimer = setTimeout(() => step(1, true), 1500);
+  skipTimer = setTimeout(() => step(1, true), document.hidden ? 0 : 1500);
 }
 
 let lastSave = 0;
 for (const m of [video, audio]) {
   const mine = fn => () => { if (m === el && !m.dataset.quiet && m.getAttribute('src')) fn(); };
   m.addEventListener('loadedmetadata', mine(() => {
-    if (startAt > 5 && startAt < m.duration - 10) m.currentTime = startAt;
+    if (startAt > 1 && startAt < m.duration - 1) seekTo(startAt);
     startAt = 0;
   }));
   m.addEventListener('waiting', mine(() => { if (!busy.media) setBusy('media', '緩衝中…'); }));
-  m.addEventListener('playing', mine(() => { setBusy('media', ''); fails = 0; wantPlay = true; paint(); }));
+  m.addEventListener('playing', mine(() => { setBusy('media', ''); fails = 0; wantPlay = true; paint(); mediaKeys(); }));
+  m.addEventListener('seeking', mine(() => { if (wrapped()) finish(); }));
   m.addEventListener('pause', mine(() => { saveLast(); paint(); }));
-  m.addEventListener('ended', mine(() => { setPos(current(), 0); step(1, true); }));
+  m.addEventListener('ended', mine(finish));
   m.addEventListener('error', mine(failed));
   m.addEventListener('timeupdate', mine(() => {
+    if (wrapped()) return finish();
+    lastT = m.currentTime;
+    if (navigator.mediaSession?.setPositionState && isFinite(m.duration)) try { navigator.mediaSession.setPositionState({ duration: m.duration, position: Math.min(m.currentTime, m.duration), playbackRate: 1 }); } catch {}
+    if (m.currentTime > 3 || m.duration < 30) preload();
     drawTime();
     if (offer && el.currentTime > 12) { offer = 0; $('resumeBar').hidden = true; }
     if (busy.media && !el.seeking && el.readyState > 2) setBusy('media', '');
@@ -331,17 +391,44 @@ function drawTime() {
   $('tDur').textContent = $('vDur').textContent = clock(d);
   if (!dragging) { $('vSeek').value = $('seek').value; $('vCur').textContent = $('tCur').textContent; }
 }
-if ('mediaSession' in navigator) {
+/* iPhone 要在開始出聲後才認得這些按鍵，所以每次播放都重新登記 */
+function mediaKeys() {
+  if (!('mediaSession' in navigator)) return;
   const on = (a, f) => { try { navigator.mediaSession.setActionHandler(a, f); } catch {} };
-  on('play', toggle); on('pause', toggle);
+  on('play', () => { if (el.paused) toggle(); });
+  on('pause', () => { wantPlay = false; el.pause(); paint(); });
+  on('seekbackward', null); on('seekforward', null);
   on('previoustrack', () => step(-1)); on('nexttrack', () => step(1));
-  on('seekto', e => { el.currentTime = e.seekTime; });
+  on('seekto', e => { seekTo(e.seekTime); });
 }
+mediaKeys();
+try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
+
+/* ---------- 鎖屏與解鎖 ---------- */
+function screenOff() {   // 影片 → 改用聲音接著播
+  if (current() && wantPlay && el === video) start(position());
+}
+function screenOn() {    // 解鎖 → 換回影片；停住了就自動接著播
+  if (!current() || !wantPlay) return;
+  if (el !== elFor(current())) return start(position());
+  stuckAt = Date.now() - 9000;
+  if (el.paused) el.play().catch(() => {});
+}
+setInterval(() => {      // 卡住 12 秒沒動就重新連線
+  if (document.hidden || !wantPlay || !current() || offline()) { stuckAt = Date.now(); return; }
+  if (el.currentTime !== stuckT) { stuckT = el.currentTime; stuckAt = Math.max(stuckAt, Date.now() - 9000); if (stuckT > 0 && !el.paused && el.readyState > 2) stuckAt = Date.now(); return; }
+  if (Date.now() - stuckAt < 12000) return;
+  stuckAt = Date.now();
+  if (++rescues > 3) { rescues = 0; wantPlay = false; el.pause(); paint(); return toast('連線一直不順，請稍後再按播放'); }
+  const it = current();
+  grab(it).then(() => { if (current() === it && wantPlay) start(position()); });
+}, 1000);
+const offline = () => navigator.onLine === false;
 $('seek').oninput = () => { dragging = true; $('tCur').textContent = clock($('seek').value / 1000 * (el.duration || 0)); };
-$('seek').onchange = () => { dragging = false; if (isFinite(el.duration)) el.currentTime = $('seek').value / 1000 * el.duration; };
+$('seek').onchange = () => { dragging = false; if (isFinite(el.duration)) seekTo($('seek').value / 1000 * el.duration); };
 $('play').onclick = toggle;
 $('next').onclick = () => { unlock(); step(1); };
-$('prev').onclick = () => { unlock(); if (el.currentTime > 5) el.currentTime = 0; else step(-1); };
+$('prev').onclick = () => { unlock(); if (el.currentTime > 5) seekTo(0); else step(-1); };
 $('shuffle').onclick = () => {
   opt.shuffle = !opt.shuffle; store.set('shuffle', opt.shuffle);
   const it = current();
@@ -413,7 +500,7 @@ $('playAll').onclick = () => {
 $('renewBtn').onclick = $('renew2').onclick = $('loginBtn').onclick = () => login(false);
 $('resumeBtn').onclick = () => {
   if (!offer) { unlock(); return start(startAt); }
-  if (el.readyState > 0) el.currentTime = offer; else startAt = offer;
+  if (el.readyState > 0) seekTo(offer); else startAt = offer;
   offer = 0;
   $('resumeBar').hidden = true;
 };
@@ -463,7 +550,7 @@ document.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => {
 function show(id) { setBusy('page', ''); for (const p of ['setup', 'login', 'app']) $(p).hidden = p !== id; }
 addEventListener('pagehide', saveLast);
 addEventListener('pageshow', e => { if (e.persisted) setBusy('page', ''); });
-document.addEventListener('visibilitychange', () => { if (document.hidden) saveLast(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) { saveLast(); screenOff(); } else screenOn(); });
 
 /* ---------- 啟動 ---------- */
 (async () => {
