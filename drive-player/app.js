@@ -45,6 +45,28 @@ let token = null;
 const clientId = () => store.get('client', '') || CFG.clientId || '';
 const valid = (ms = 30000) => !!token && token.exp - Date.now() > ms;
 
+/* 免登入模式：用通關密碼換通行證，快到期時自動換新 */
+const SERVER = CFG.server || '';
+let renewing = null, renewWhy = '';
+function renew(pass, fresh) {
+  if (!SERVER) return Promise.resolve(false);
+  return renewing ||= (async () => {
+    const key = store.get('key', '');
+    if (!pass && !key) { renewWhy = 'denied'; return false; }
+    try {
+      const r = await fetch(SERVER, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(pass ? { pass } : { key, fresh }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { renewWhy = j.error || 'server'; if (r.status === 401) store.del('key'); return false; }
+      store.set('key', j.key);
+      token = { access: j.access, exp: Date.now() + j.expires_in * 1000 };
+      await kv('readwrite', s => s.put(token, 'token'));
+      renewWhy = '';
+      return true;
+    } catch { renewWhy = 'offline'; return false; }
+  })().finally(() => { renewing = null; });
+}
+const whyText = () => ({ denied: '通關密碼不對，或已經換過了。', too_many: '輸入錯誤太多次，請 15 分鐘後再試。', offline: '連不上網路，請檢查連線後再試。', setup_key: 'Vercel 的 GOOGLE_KEY 還沒設好。', setup_passcode: 'Vercel 的 PASSCODE 還沒設好，至少要 8 個字。', google: 'Google 暫時沒有回應，請稍後再試。' }[renewWhy] || '伺服器暫時沒有回應，請稍後再試。');
+
 function login(pick) {
   const state = crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2);
   store.set('state', state);
@@ -72,10 +94,10 @@ async function takeRedirect() {
 
 /* ---------- Google Drive ---------- */
 class NeedLogin extends Error {}
-async function drive(path, params) {
-  if (!valid(0)) throw new NeedLogin();
+async function drive(path, params, again) {
+  if (!valid(0) && !await renew()) { if (SERVER && renewWhy !== 'denied') throw new Error(whyText()); throw new NeedLogin(); }
   const r = await fetch(`${API}/${path}?${new URLSearchParams(params)}`, { headers: { Authorization: 'Bearer ' + token.access } });
-  if (r.status === 401) { token = null; throw new NeedLogin(); }
+  if (r.status === 401) { token = null; if (SERVER && !again && await renew('', true)) return drive(path, params, true); throw new NeedLogin(); }
   if (!r.ok) {
     const j = await r.json().catch(() => ({}));
     const why = j.error?.errors?.[0]?.reason || '';
@@ -92,7 +114,7 @@ async function listFolder(id) {
   let pageToken = '';
   do {
     const j = await drive('files', {
-      q: `'${id}' in parents and trashed = false and (mimeType = '${FOLDER}' or mimeType contains 'video/' or mimeType contains 'audio/')`,
+      q: `${id === 'shared' ? 'sharedWithMe = true' : `'${id}' in parents`} and trashed = false and (mimeType = '${FOLDER}' or mimeType contains 'video/' or mimeType contains 'audio/')`,
       fields: 'nextPageToken,files(id,name,mimeType,size)', pageSize: 1000,
       supportsAllDrives: true, includeItemsFromAllDrives: true, ...(pageToken && { pageToken }),
     });
@@ -104,7 +126,7 @@ async function listFolder(id) {
 }
 
 /* ---------- 資料夾畫面 ---------- */
-const ROOT = { id: 'root', name: '我的雲端硬碟' };
+const ROOT = SERVER ? { id: 'shared', name: '我的影音' } : { id: 'root', name: '我的雲端硬碟' };
 let path = [], items = [], loadNo = 0;
 const ICON = {
   folder: 'M3 7a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
@@ -127,6 +149,7 @@ async function openPath(p) {
   try {
     const got = await listFolder(cur.id);
     if (no !== loadNo) return;
+    if (cur.id === 'shared' && got.length === 1 && got[0].kind === 'folder') return openPath([{ id: got[0].id, name: got[0].name }]);   // 只有一個資料夾就直接打開
     items = got;
     store.set('path', p);
     render();
@@ -482,6 +505,7 @@ for (const m of [video, audio]) {
     if (wrapped()) return finish();
     lastT = m.currentTime;
     if (navigator.mediaSession?.setPositionState && isFinite(m.duration)) try { navigator.mediaSession.setPositionState({ duration: m.duration, position: Math.min(m.currentTime, m.duration), playbackRate: speed }); } catch {}
+    if (SERVER && !valid(6e5)) renew();
     if (m.currentTime > 1.5) preload();
     drawTime();
     if (offer && el.currentTime > 12) { offer = 0; $('resumeBar').hidden = true; }
@@ -639,6 +663,7 @@ $('videoBox').onclick = e => {
 
 /* ---------- 登入到期 ---------- */
 function needLogin() {
+  if (SERVER) return void autoRenew();
   setFull(false);
   wantPlay = false;
   el.pause();
@@ -646,8 +671,18 @@ function needLogin() {
   $('renewText').textContent = '登入到期了，重新登入就能接著播';
   $('renewBar').hidden = false;
 }
+async function autoRenew() {
+  const it = current();
+  setBusy('page', '重新連線…');
+  const ok = await renew();
+  setBusy('page', '');
+  if (ok) { if (it && it === current()) start(position()); return; }
+  if (renewWhy === 'denied') { el.pause(); wantPlay = false; show('login'); $('loginError').textContent = whyText(); $('loginError').hidden = false; return; }
+  wantPlay = false; paint(); toast(whyText());
+}
 setInterval(() => {
   if ($('app').hidden || !token) return;
+  if (SERVER) { if (!valid(6e5) && navigator.onLine !== false) renew(); return; }
   const left = Math.ceil((token.exp - Date.now()) / 60000);
   if (left <= 10 && left > 0) { $('renewText').textContent = `登入再 ${left} 分鐘到期`; $('renewBar').hidden = false; }
 }, 20000);
@@ -667,7 +702,7 @@ $('resumeBtn').onclick = () => {
   offer = 0;
   $('resumeBar').hidden = true;
 };
-$('menuBtn').onclick = () => { $('audioOnly').checked = opt.audioOnly; $('account').textContent = store.get('mail', '') && '目前帳號：' + store.get('mail', ''); $('folderError').hidden = true; $('menu').showModal(); };
+$('menuBtn').onclick = () => { $('audioOnly').checked = opt.audioOnly; $('account').textContent = SERVER ? '用通關密碼登入，會自動續期' : store.get('mail', '') && '目前帳號：' + store.get('mail', ''); $('folderError').hidden = true; $('menu').showModal(); };
 for (const [n, m] of [['a', audio], ['v', video]])
   for (const t of ['play', 'pause', 'playing', 'waiting', 'stalled', 'error', 'ended', 'seeking'])
     m.addEventListener(t, () => note(`${n}.${t} ${m.currentTime.toFixed(1)} rs${m.readyState}${m.error ? ' e' + m.error.code : ''}`));
@@ -702,7 +737,7 @@ $('logout').onclick = async () => {
   hold = onAir = '';
   el.pause(); queue = []; qi = -1; token = null;
   await kv('readwrite', s => s.delete('token'));
-  for (const k of ['last', 'path', 'home', 'mail', 'pos']) store.del(k);
+  for (const k of ['last', 'path', 'home', 'mail', 'pos', 'key']) store.del(k);
   location.replace(HERE);
 };
 $('setupForm').onsubmit = e => {
@@ -713,6 +748,20 @@ $('setupForm').onsubmit = e => {
     $('setupError').hidden = false; return;
   }
   store.set('client', v); show('login');
+};
+$('passForm').onsubmit = async e => {
+  e.preventDefault();
+  const v = $('passInput').value.trim();
+  if (!v) return;
+  $('passBtn').disabled = true;
+  $('loginError').hidden = true;
+  setBusy('page', '確認中…');
+  const ok = await renew(v);
+  $('passBtn').disabled = false;
+  if (!ok) { setBusy('page', ''); $('loginError').textContent = whyText(); $('loginError').hidden = false; return; }
+  $('passInput').value = '';
+  for (const k of ['path', 'home', 'mail', 'last']) store.del(k);
+  boot();
 };
 $('resetBtn').onclick = () => { $('clientInput').value = clientId(); show('setup'); };
 document.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => {
@@ -731,6 +780,14 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) { sav
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   let err = '';
   try { err = await takeRedirect(); if (!token) token = await kv('readonly', s => s.get('token')); } catch { err = err || '這個瀏覽器不能儲存登入資料，請關閉無痕模式。'; }
+  if (SERVER) {
+    $('passForm').hidden = false;
+    $('loginBtn').hidden = $('resetBtn').hidden = $('renew2').hidden = true;
+    $('loginNote').textContent = '輸入通關密碼就能聽，不用登入 Google。';
+    if (!store.get('key', '')) { token = null; return show('login'); }
+    if (!valid(60000) && !await renew() && renewWhy === 'denied') { token = null; err = whyText(); show('login'); $('loginError').textContent = err; $('loginError').hidden = false; return; }
+    return boot();
+  }
   if (!clientId()) return show('setup');
   if (!valid()) {
     token = null;
@@ -738,6 +795,9 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) { sav
     $('loginError').textContent = err; $('loginError').hidden = !err;
     return;
   }
+  boot();
+})();
+function boot() {
   show('app');
   const last = store.get('last', null);
   if (last?.queue?.[last.qi]) {
@@ -750,5 +810,5 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) { sav
   const home = store.get('home', ROOT);
   const p = store.get('path', null);
   openPath(p?.length ? p : [home]);
-  if (!store.get('mail', '')) drive('about', { fields: 'user(emailAddress)' }).then(j => store.set('mail', j.user.emailAddress)).catch(() => {});
-})();
+  if (!SERVER && !store.get('mail', '')) drive('about', { fields: 'user(emailAddress)' }).then(j => store.set('mail', j.user.emailAddress)).catch(() => {});
+}
