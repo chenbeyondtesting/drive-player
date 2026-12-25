@@ -141,6 +141,22 @@ async function drive(path, params, again) {
 }
 const FOLDER = 'application/vnd.google-apps.folder';
 const byName = new Intl.Collator('zh-Hant', { numeric: true }).compare;
+const stem = n => n.normalize('NFC').replace(/\.[a-z0-9]{2,4}$/i, '').trim().toLowerCase();
+/* 資料夾裡的「歌手….csv」：有「歌名」和「歌手」兩欄就會顯示歌手 */
+async function singers(f) {
+  if (!f) return {};
+  const kept = store.get('singers', {})[f.id];
+  if (kept?.md5 === f.md5Checksum) return kept.who;
+  try {
+    const r = await timed(`${API}/files/${encodeURIComponent(f.id)}?alt=media&supportsAllDrives=true`, { headers: { Authorization: 'Bearer ' + token.access } });
+    if (!r.ok) throw 0;
+    const rows = (await r.text()).replace(/^\uFEFF/, '').split(/\r?\n/).map(l => [...l.matchAll(/(?:^|,)(?:"((?:[^"]|"")*)"|([^,]*))/g)].map(m => (m[1] ?? m[2] ?? '').replace(/""/g, '"').trim()));
+    const a = rows[0].indexOf('歌名'), b = rows[0].indexOf('歌手'), who = {};
+    if (a >= 0 && b >= 0) for (const c of rows.slice(1)) if (c[a] && c[b]) who[stem(c[a])] = c[b];
+    store.set('singers', { ...store.get('singers', {}), [f.id]: { md5: f.md5Checksum, who } });
+    return who;
+  } catch { return kept?.who || {}; }
+}
 async function listFolder(id) {
   const out = [];
   let pageToken = '';
@@ -154,12 +170,12 @@ async function listFolder(id) {
     pageToken = j.nextPageToken;
   } while (pageToken);
   const kindOf = f => f.mimeType === FOLDER ? 'folder' : /\.(m4a|mp3|aac|flac|wav|ogg|opus)$/i.test(f.name) ? 'audio' : (/^(video|audio)\//.exec(f.mimeType) || [])[1];
-  const stem = n => n.normalize('NFC').replace(/\.[a-z0-9]{2,4}$/i, '').trim().toLowerCase();
+  const who = await singers(out.find(f => /歌手.*\.csv$/i.test(f.name)));
   const words = new Map(out.filter(f => /\.lrc$/i.test(f.name)).map(f => [stem(f.name), f]));   // 同檔名的歌詞
   const items = [];
   for (const f of out) {
     const kind = /\.lrc$/i.test(f.name) ? '' : kindOf(f);
-    if (kind) items.push({ id: f.id, name: f.name, size: +f.size || 0, kind, md5: f.md5Checksum || '', ...(kind === 'audio' && words.has(stem(f.name)) && { lrc: words.get(stem(f.name)).id, lrcMd5: words.get(stem(f.name)).md5Checksum || '' }) });
+    if (kind) items.push({ id: f.id, name: f.name, size: +f.size || 0, kind, md5: f.md5Checksum || '', by: who[stem(f.name)] || '', ...(kind === 'audio' && words.has(stem(f.name)) && { lrc: words.get(stem(f.name)).id, lrcMd5: words.get(stem(f.name)).md5Checksum || '' }) });
   }
   return items.sort((a, b) => (b.kind === 'folder') - (a.kind === 'folder') || byName(a.name, b.name));
 }
@@ -187,8 +203,9 @@ async function openPath(p) {
   const apply = got => {
     if (cur.id === 'shared' && got.length === 1 && got[0].kind === 'folder') { openPath([{ id: got[0].id, name: got[0].name }]); return true; }   // 只有一個資料夾就直接打開
     items = got;
-    for (const q of queue) { const x = got.find(i => i.id === q.id); if (x) q.lrc = x.lrc; }   // 後來才補上的歌詞也接得到
+    for (const q of queue) { const x = got.find(i => i.id === q.id); if (x) { q.lrc = x.lrc; q.by = x.by; } }   // 後來才補上的歌詞也接得到
     lyrics();
+    paint();
     store.set('path', path);
     render();
   };
@@ -230,13 +247,14 @@ async function addRoot() {
 }
 function render() {
   const q = $('search').value.trim().toLowerCase();
-  const shown = items.filter(i => i.name.toLowerCase().includes(q));
+  const shown = items.filter(i => (i.name + ' ' + (i.by || '')).toLowerCase().includes(q));
   const pos = store.get('pos', {});
   $('list').replaceChildren(...shown.map(it => {
     const li = document.createElement('li'), b = document.createElement('button');
     b.type = 'button';
     b.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICON[it.kind]}"/></svg><span class="t"><span></span><small></small></span>`;
     b.querySelector('.t span').textContent = it.kind === 'folder' ? it.name : title(it);
+    if (it.by) { const s = document.createElement('em'); s.textContent = ' - ' + it.by; b.querySelector('.t span').append(s); }
     const sub = b.querySelector('small');
     if (it.kind === 'folder') sub.remove();
     else sub.textContent = sizeText(it.size) + (it.lrc ? '，有歌詞' : '') + (pos[it.id] ? `，看到 ${clock(pos[it.id])}` : '');
@@ -344,6 +362,7 @@ async function saveOne(it) {
   const m = { id: it.id, bytes: buf.byteLength, type, it, lines };
   await box('readwrite', ['meta', 'data'], t => { t.objectStore('data').put(buf, it.id); t.objectStore('meta').put(m, it.id); });
   saved.set(it.id, m);
+  if (blobs.has(it.id) && onAir !== it.id) { URL.revokeObjectURL(blobs.get(it.id)); blobs.delete(it.id); }
 }
 async function runDl() {
   if (dl.on) return;
@@ -380,11 +399,12 @@ async function runDl() {
   else if (n) toast(`下載完成，${n} 首沒網路也能聽`);
 }
 async function syncSaved(got) {      // 歌詞後來補上或改過，手機裡的也跟著更新
+  addDl(got.filter(i => saved.has(i.id) && !fresh(i)));    // 雲端換過音檔的，自動重抓
   for (const it of got) {
     const m = saved.get(it.id);
-    if (!m || (m.it.lrc === it.lrc && m.it.lrcMd5 === it.lrcMd5 && m.it.name === it.name)) continue;
+    if (!m || (m.it.lrc === it.lrc && m.it.lrcMd5 === it.lrcMd5 && m.it.name === it.name && (m.it.by || '') === it.by)) continue;
     try {
-      if (it.lrc) { lrcs.delete(it.lrc); m.lines = null; }
+      if (it.lrc && m.it.lrcMd5 !== it.lrcMd5) { lrcs.delete(it.lrc); m.lines = null; }
       const next = { ...m, lines: it.lrc ? await getLrc(it.lrc) : null, it: { ...it, md5: m.it.md5 } };
       await box('readwrite', ['meta'], t => t.objectStore('meta').put(next, it.id));
       saved.set(it.id, next);
@@ -529,13 +549,14 @@ function grab(it) {
   if (grabbing?.id === it.id) grabbing.result = p;
   return p;
 }
+const typeOf = (it, t) => /\.m4a$/i.test(it.name) ? 'audio/mp4' : t;     // Drive 給的類型不一定準
 const opening = new Map();
 function fromPhone(it) {
   if (!opening.has(it.id)) opening.set(it.id, (async () => {
     try {
       const buf = await box('readonly', ['data'], t => t.objectStore('data').get(it.id));
       if (!buf) throw 0;
-      if (!blobs.has(it.id) && wanted().some(x => x.id === it.id)) blobs.set(it.id, URL.createObjectURL(new Blob([buf], { type: saved.get(it.id)?.type || 'audio/mp4' })));
+      if (!blobs.has(it.id) && wanted().some(x => x.id === it.id)) blobs.set(it.id, URL.createObjectURL(new Blob([buf], { type: typeOf(it, saved.get(it.id)?.type || 'audio/mp4') })));
       setTimeout(preload);
       return blobs.has(it.id);
     } catch {                       // iPhone 把資料清掉了：改回從網路播
@@ -564,7 +585,7 @@ async function fetchWhole(it) {
       got += value.length;
       if (loading === it.id && it.size) setBusy('media', `載入中… ${Math.min(99, Math.floor(got / it.size * 100))}%\n${title(it)}`);
     }
-    const b = new Blob(parts, { type: r.headers.get('Content-Type') || '' });
+    const b = new Blob(parts, { type: typeOf(it, r.headers.get('Content-Type') || '') });
     if (it.size && b.size !== it.size) throw new Error('size');
     if (!wanted().some(x => x.id === it.id)) return false;
     blobs.set(it.id, URL.createObjectURL(b));
@@ -713,8 +734,26 @@ function toggle() {
   else { wantPlay = false; el.pause(); }
 }
 async function failed() {
-  const it = current(), at = position();
+  const it = current(), at = position(), local = blobs.has(it?.id) && [3, 4].includes(el.error?.code);
   startAt = at;
+  if (local) {                   // 檔案就在手機裡卻解不開：跟網路無關，丟掉這份重抓一次
+    note('bad copy ' + it.size);
+    if (retried !== it.id && navigator.onLine !== false) {
+      retried = it.id;
+      const had = saved.has(it.id);
+      setBusy('media', `重新載入…\n${title(it)}`);
+      URL.revokeObjectURL(blobs.get(it.id));
+      blobs.delete(it.id);
+      saved.delete(it.id);
+      await box('readwrite', ['meta', 'data'], t => { t.objectStore('meta').delete(it.id); t.objectStore('data').delete(it.id); }).catch(() => {});
+      if (!valid()) await renew();
+      const ok = await fetchWhole(it);
+      if (current() !== it) return;
+      render();
+      if (ok) { if (had) addDl([it]); return start(at); }
+    }
+    return giveUp(it, '這支手機讀不了這個檔案');
+  }
   if (!valid() && !have(it) && !queue.some(x => saved.has(x.id))) return needLogin();
   try { await drive('about', { fields: 'user(emailAddress)' }); }
   catch (e) {
@@ -731,8 +770,12 @@ async function failed() {
     retried = it.id;
     if (!blobs.has(it.id)) { await grab(it); if (current() === it) start(at); return; }
   }
+  giveUp(it, '播不了');
+}
+function giveUp(it, why) {
+  setBusy('media', '');
   if (++fails >= Math.min(3, queue.length)) { wantPlay = false; paint(); return toast('連續幾個檔案都播不了，先停在這裡'); }
-  toast(`「${title(it)}」播不了，換下一個`);
+  toast(`「${title(it)}」${why}，換下一個`);
   skipTimer = setTimeout(() => step(1, true), document.hidden ? 0 : 1500);
 }
 
@@ -900,7 +943,7 @@ function paint() {
   lyrics();
   if (!it) return;
   const on = wantPlay && !(!loading && el.paused && el.readyState > 2);
-  $('nowTitle').textContent = title(it);
+  $('nowTitle').textContent = title(it) + (it.by ? ' - ' + it.by : '');
   $('nowPos').textContent = `${qi + 1} / ${queue.length}`;
   $('playPath').setAttribute('d', on ? 'M8 5v14M16 5v14' : 'M8 5l11 7-11 7z');
   $('playPath').setAttribute('stroke-width', on ? 4 : 2);
@@ -908,14 +951,14 @@ function paint() {
   $('vPlay').setAttribute('aria-label', on ? '暫停' : '播放');
   $('vPlayPath').setAttribute('d', $('playPath').getAttribute('d'));
   $('vPlayPath').setAttribute('stroke-width', on ? 4 : 2);
-  $('vTitle').textContent = title(it);
+  $('vTitle').textContent = $('nowTitle').textContent;
   if (!on && full) wake();
   $('shuffle').setAttribute('aria-pressed', opt.shuffle);
   $('loop').classList.toggle('active', opt.loop !== 'off');
   $('loop').setAttribute('aria-label', '循環：' + { off: '關閉', all: '全部', one: '單曲' }[opt.loop]);
   $('loopOne').hidden = opt.loop !== 'one';
   if ('mediaSession' in navigator) {
-    navigator.mediaSession.metadata = new MediaMetadata({ title: title(it), artist: path[path.length - 1]?.name || '', artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
+    navigator.mediaSession.metadata = new MediaMetadata({ title: title(it), artist: it.by || path[path.length - 1]?.name || '', artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
     navigator.mediaSession.playbackState = on ? 'playing' : 'paused';
   }
 }
@@ -1053,7 +1096,7 @@ $('upBtn').onclick = () => { if (path.length > 1) openPath(path.slice(0, -1)); }
 $('search').oninput = render;
 $('playAll').onclick = () => {
   const q = $('search').value.trim().toLowerCase();
-  playList(items.filter(i => i.kind !== 'folder' && i.name.toLowerCase().includes(q)));
+  playList(items.filter(i => i.kind !== 'folder' && (i.name + ' ' + (i.by || '')).toLowerCase().includes(q)));
 };
 $('renewBtn').onclick = $('renew2').onclick = $('loginBtn').onclick = () => login(false);
 $('resumeBtn').onclick = () => {
@@ -1069,7 +1112,7 @@ for (const [n, m] of [['a', audio], ['v', video]])
     m.addEventListener(t, () => note(`${n}.${t} ${m.currentTime.toFixed(1)} rs${m.readyState}${m.error ? ' e' + m.error.code : ''}`));
 document.addEventListener('visibilitychange', () => note(document.hidden ? 'HIDDEN' : 'VISIBLE'));
 $('copyLog').onclick = async () => {
-  const t = ['v14 ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size}`, ...logs].join('\n');
+  const t = ['v15 ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size}`, ...logs].join('\n');
   try { await navigator.clipboard.writeText(t); toast('已複製，貼給 Claude 就可以'); } catch { toast('複製失敗，請再按一次'); }
 };
 $('closeMenu').onclick = () => $('menu').close();

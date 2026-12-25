@@ -34,6 +34,7 @@ header{position:sticky;top:0;z-index:2;background:var(--bg);padding-top:env(safe
 ul{list-style:none;margin:0;padding:0}
 #list button{display:flex;align-items:center;gap:12px;width:100%;min-height:58px;padding:8px 4px;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0;background:none;white-space:normal}
 #list svg{flex:none;width:24px;height:24px;fill:none;stroke:var(--mute);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+#list em{font-style:normal;font-weight:400;color:var(--mute)}
 #list li{display:flex;align-items:stretch}
 #list li>button:first-child{flex:1;min-width:0}
 #list .dl{flex:none;width:56px;justify-content:center;padding:0;color:var(--mute);font-size:13px;white-space:nowrap;font-variant-numeric:tabular-nums}
