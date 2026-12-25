@@ -169,7 +169,7 @@ const elFor = it => it.kind === 'video' && !opt.audioOnly && !document.hidden ? 
 /* iPhone 在歌曲「自然播完」時會收回播放權，鎖屏時下一首就起不來。
    所以讓元件一直循環，偵測到跳回開頭的瞬間換歌，權限就不會斷。 */
 video.loop = audio.loop = true;
-let lastT = 0, manualAt = 0, stuckAt = 0, stuckT = -1, rescues = 0;
+let lastT = 0, manualAt = 0, stuckAt = 0, stuckT = -1, rescues = 0, tickT = -1, tickAt = 0;
 const seekTo = t => { manualAt = Date.now(); lastT = t; el.currentTime = t; };
 const position = () => startAt || el.currentTime || 0;
 function wrapped() {
@@ -202,8 +202,14 @@ async function grab(it) {
   finally { if (grabbing === job) grabbing = null; }
 }
 let graceUntil = 0;
+function ahead() {
+  const b = el.buffered, t = el.currentTime;
+  for (let i = 0; i < b.length; i++) if (b.start(i) <= t + .5 && b.end(i) > t) return b.end(i) >= el.duration - 1 ? Infinity : b.end(i) - t;
+  return 0;
+}
 async function preload() {
-  if (grabbing || Date.now() < graceUntil) return;
+  if (!current() || grabbing || Date.now() < graceUntil) return;
+  if (!blobs.has(current().id) && ahead() < 15 && el.currentTime < 25) return;   // 先讓正在播的緩衝夠，不搶頻寬
   const it = [current(), nextItem()].find(x => x && !blobs.has(x.id) && x.size <= BIG);
   if (it && !await grab(it)) graceUntil = Date.now() + 8000;
 }
@@ -260,7 +266,7 @@ function start(at) {
   const nextEl = elFor(it), other = nextEl === video ? audio : video;
   if (el === nextEl) el.pause();
   el = nextEl;
-  lastT = 0; stuckT = -1; stuckAt = Date.now();
+  lastT = 0; tickT = -1; tickAt = Date.now(); stuckT = -1; stuckAt = Date.now();
   delete el.dataset.quiet;
   startAt = at ?? 0;
   $('videoBox').hidden = el !== video;
@@ -334,7 +340,7 @@ for (const m of [video, audio]) {
     if (m.currentTime > 3 || m.duration < 30) preload();
     drawTime();
     if (offer && el.currentTime > 12) { offer = 0; $('resumeBar').hidden = true; }
-    if (busy.media && !el.seeking && el.readyState > 2) setBusy('media', '');
+    if (busy.media && !el.seeking && el.readyState > 2 && el.currentTime !== tickT) setBusy('media', '');
     if (Date.now() - lastSave > 5000) { lastSave = Date.now(); saveLast(); }
   }));
   m.addEventListener('durationchange', mine(drawTime));
@@ -414,6 +420,17 @@ function screenOn() {    // 解鎖 → 換回影片；停住了就自動接著�
   stuckAt = Date.now() - 9000;
   if (el.paused) el.play().catch(() => {});
 }
+setInterval(() => {      // 播到一半停住就顯示緩衝中（iPhone 不一定會通知，所以自己看時間有沒有在走）
+  if (document.hidden || !wantPlay || !current() || el.paused || dragging) { tickAt = Date.now(); return; }
+  if (el.currentTime !== tickT) {
+    tickT = el.currentTime; tickAt = Date.now();
+    if (busy.media === '緩衝中…' && !el.seeking) setBusy('media', '');
+    return;
+  }
+  if (Date.now() - tickAt < 700) return;
+  if (!busy.media) setBusy('media', '緩衝中…');
+  if (blobs.has(current().id) && !el.src.startsWith('blob:')) start(position());   // 整首已抓好，直接換過去
+}, 250);
 setInterval(() => {      // 卡住 12 秒沒動就重新連線
   if (document.hidden || !wantPlay || !current() || offline()) { stuckAt = Date.now(); return; }
   if (el.currentTime !== stuckT) { stuckT = el.currentTime; stuckAt = Math.max(stuckAt, Date.now() - 9000); if (stuckT > 0 && !el.paused && el.readyState > 2) stuckAt = Date.now(); return; }
