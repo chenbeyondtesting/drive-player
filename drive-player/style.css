@@ -70,3 +70,19 @@ body.full #vSeek{flex:1;min-width:0;height:44px;pointer-events:auto;accent-color
 #loading i{width:44px;height:44px;border:5px solid var(--line);border-top-color:var(--acc);border-radius:50%;animation:spin .9s linear infinite}
 @keyframes spin{to{transform:rotate(1turn)}}
 #toast{position:fixed;left:50%;bottom:215px;transform:translateX(-50%);z-index:20;width:max-content;max-width:88vw;background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:12px}
+#lyricBox{position:relative;background:#10241c;color:#fff}
+#lyrics{position:relative;height:34vh;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:none;padding:15vh 56px;text-align:center;-webkit-mask:linear-gradient(#0000,#000 18%,#000 82%,#0000);mask:linear-gradient(#0000,#000 18%,#000 82%,#0000)}
+#lyrics::-webkit-scrollbar{display:none}
+#lyrics button{display:block;width:100%;min-height:0;padding:.35em 0;border:0;border-radius:8px;background:none;color:#b4c6bd;font-size:1em;line-height:1.4;text-wrap:balance;white-space:pre-line;overflow-wrap:anywhere;transition:color .2s}
+#lyrics .on{color:#ffe08a;font-weight:700}
+#lyrics p{margin:0;color:#b4c6bd;font-size:16px}
+#lyricBox.none #lyrics{height:56px;padding:15px 56px;-webkit-mask:none;mask:none}
+#lyricBox.none .lybtn{display:none}
+.lybtn{position:absolute;right:4px;bottom:4px;display:grid;gap:4px}.lybtn .icon{width:44px;height:44px;background:#0006;color:#fff;font-size:18px}
+@media (orientation:landscape) and (max-height:500px){#lyrics{height:max(110px,calc(100vh - 215px));padding-block:12vh}}
+body.lyfull{overflow:hidden}
+body.lyfull header{position:fixed;inset:0;display:flex;flex-direction:column;border:0;background:#10241c;padding-bottom:var(--foot)}
+body.lyfull .bar{display:none}
+body.lyfull #lyricBox{flex:1;min-height:0}
+body.lyfull #lyricBox #lyrics{height:100%;padding:38vh 28px}
+body.lyfull #lyricBox .lybtn{display:grid;bottom:12px;right:10px}

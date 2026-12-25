@@ -114,14 +114,21 @@ async function listFolder(id) {
   let pageToken = '';
   do {
     const j = await drive('files', {
-      q: `${id === 'shared' ? 'sharedWithMe = true' : `'${id}' in parents`} and trashed = false and (mimeType = '${FOLDER}' or mimeType contains 'video/' or mimeType contains 'audio/')`,
+      q: `${id === 'shared' ? 'sharedWithMe = true' : `'${id}' in parents`} and trashed = false`,
       fields: 'nextPageToken,files(id,name,mimeType,size)', pageSize: 1000,
       supportsAllDrives: true, includeItemsFromAllDrives: true, ...(pageToken && { pageToken }),
     });
     out.push(...j.files);
     pageToken = j.nextPageToken;
   } while (pageToken);
-  const items = out.map(f => ({ id: f.id, name: f.name, size: +f.size || 0, kind: f.mimeType === FOLDER ? 'folder' : f.mimeType.startsWith('video/') ? 'video' : 'audio' }));
+  const kindOf = f => f.mimeType === FOLDER ? 'folder' : /\.(m4a|mp3|aac|flac|wav|ogg|opus)$/i.test(f.name) ? 'audio' : (/^(video|audio)\//.exec(f.mimeType) || [])[1];
+  const stem = n => n.normalize('NFC').replace(/\.[a-z0-9]{2,4}$/i, '').trim().toLowerCase();
+  const words = new Map(out.filter(f => /\.lrc$/i.test(f.name)).map(f => [stem(f.name), f.id]));   // 同檔名的歌詞
+  const items = [];
+  for (const f of out) {
+    const kind = /\.lrc$/i.test(f.name) ? '' : kindOf(f);
+    if (kind) items.push({ id: f.id, name: f.name, size: +f.size || 0, kind, ...(kind === 'audio' && words.has(stem(f.name)) && { lrc: words.get(stem(f.name)) }) });
+  }
   return items.sort((a, b) => (b.kind === 'folder') - (a.kind === 'folder') || byName(a.name, b.name));
 }
 
@@ -151,6 +158,8 @@ async function openPath(p) {
     if (no !== loadNo) return;
     if (cur.id === 'shared' && got.length === 1 && got[0].kind === 'folder') return openPath([{ id: got[0].id, name: got[0].name }]);   // 只有一個資料夾就直接打開
     items = got;
+    for (const q of queue) { const x = got.find(i => i.id === q.id); if (x) q.lrc = x.lrc; }   // 後來才補上的歌詞也接得到
+    lyrics();
     store.set('path', p);
     render();
   } catch (e) {
@@ -170,7 +179,7 @@ function render() {
     b.querySelector('.t span').textContent = it.kind === 'folder' ? it.name : title(it);
     const sub = b.querySelector('small');
     if (it.kind === 'folder') sub.remove();
-    else sub.textContent = sizeText(it.size) + (pos[it.id] ? `，看到 ${clock(pos[it.id])}` : '');
+    else sub.textContent = sizeText(it.size) + (it.lrc ? '，有歌詞' : '') + (pos[it.id] ? `，看到 ${clock(pos[it.id])}` : '');
     if (current()?.id === it.id) { b.classList.add('on'); b.setAttribute('aria-current', 'true'); }
     b.onclick = () => it.kind === 'folder' ? openPath([...path, { id: it.id, name: it.name }]) : playList(items.filter(x => x.kind !== 'folder'), it.id);
     li.append(b);
@@ -183,7 +192,7 @@ function render() {
 
 /* ---------- 播放 ---------- */
 const video = $('video'), audio = $('audio');
-const opt = { shuffle: store.get('shuffle', false), loop: store.get('loop', 'off'), audioOnly: store.get('audioOnly', false) };
+const opt = { shuffle: store.get('shuffle', false), loop: store.get('loop', 'off'), audioOnly: store.get('audioOnly', false), lyrics: store.get('lyrics', true) };
 let queue = [], qi = -1, el = audio, startAt = 0, fails = 0, unlocked = false, wantPlay = false, skipTimer = 0, offer = 0;
 const current = () => queue[qi];
 const clock = s => { s = Math.floor(s || 0); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = String(s % 60).padStart(2, '0'); return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`; };
@@ -234,7 +243,7 @@ function sync() {       // 讓畫面跟上聲音
 }
 setInterval(sync, 250);
 async function keepAwake() {   // 靜音影片不會讓螢幕保持亮著，看影片時自己要求
-  const want = !document.hidden && hasPicture() && wantPlay && !audio.paused;
+  const want = !document.hidden && (hasPicture() || (LY.lines.length > 0 && !$('lyricBox').hidden)) && wantPlay && !audio.paused;
   if (!navigator.wakeLock || want === !!awake) return;
   if (!want) { const w = awake; awake = null; if (w !== 'asking') w.release?.().catch(() => {}); return; }
   awake = 'asking';
@@ -262,6 +271,7 @@ function finish() {
   if (opt.loop !== 'one') step(1, true);
 }
 /* 把正在播的和下一首整首抓好，鎖屏、換歌、斷線時就不必等網路 */
+const LY = { key: '', lines: [], at: -1, free: 0, bad: false };
 const blobs = new Map(), BIG = 2.2e8, TEE = BIG;
 let grabbing = null, retried = '';
 let WHOLE = CFG.whole ?? 6e7;   // 這個大小以內：整首抓好才開始播，播到一半就不會再受網路影響
@@ -337,6 +347,7 @@ function ahead() {
 }
 async function preload() {
   if (!current() || grabbing || Date.now() < graceUntil) return;
+  for (const x of wanted()) if (x.lrc && opt.lyrics && !lrcs.has(x.lrc) && valid()) { await getLrc(x.lrc).catch(() => {}); if (grabbing) return; }
   if (audio.currentTime < 1.5 && blobs.has(current().id)) return;   // 連續快按時先別急著抓
   const list = wanted(), prev = queue[qi - 1];
   const it = list.find(x => !blobs.has(x.id) && x !== prev);
@@ -533,12 +544,101 @@ function saveLast() {
   store.set('last', { queue: queue.slice(from, from + 500), qi: qi - from, at: Math.floor(t) });
 }
 
+/* ---------- 歌詞 ---------- */
+function parseLrc(text) {
+  const by = new Map(), off = +(/\[offset:\s*([+-]?\d+)/i.exec(text) || [])[1] / 1000 || 0;
+  for (const row of text.split(/\r?\n/)) {
+    const words = row.replace(/\[[^\]]*\]/g, '').replace(/<\d+:[\d.:]+>/g, '').trim();
+    for (const m of row.matchAll(/\[(\d+):(\d+(?:[.:]\d+)?)\]/g)) {
+      const t = Math.max(0, +m[1] * 60 + +m[2].replace(':', '.') - off);
+      by.set(t, by.get(t) ? by.get(t) + '\n' + words : words);     // 同一個時間有兩句就是翻譯，放一起
+    }
+  }
+  return [...by].map(([t, words]) => ({ t, words })).sort((x, y) => x.t - y.t);
+}
+const lrcs = new Map();
+async function getLrc(id) {
+  if (lrcs.has(id)) return lrcs.get(id);
+  if (!valid(0)) await renew();
+  const r = await fetch(`${API}/files/${encodeURIComponent(id)}?alt=media&supportsAllDrives=true`, { headers: { Authorization: 'Bearer ' + token?.access } });
+  if (!r.ok) throw new Error(r.status);
+  const b = await r.arrayBuffer();
+  let t;
+  try { t = new TextDecoder('utf-8', { fatal: true }).decode(b); } catch { t = new TextDecoder('gb18030').decode(b); }
+  const lines = parseLrc(t);
+  lrcs.set(id, lines);
+  return lines;
+}
+function lyrics(again) {        // 換歌時換上這首的歌詞
+  const it = current(), on = it?.kind === 'audio' && opt.lyrics;
+  $('lyricBox').hidden = !on;
+  if (!on) { LY.key = ''; LY.lines = []; if (document.body.classList.contains('lyfull')) lyFull(false); return; }
+  const key = it.id + ' ' + (it.lrc || '');
+  if (key === LY.key && !again) return;
+  LY.key = key; LY.lines = []; LY.at = -1; LY.free = 0; LY.bad = false;
+  $('lyricBox').classList.toggle('none', !it.lrc);
+  lyMsg(it.lrc ? '歌詞載入中…' : '這首還沒有歌詞');
+  if (!it.lrc) return;
+  getLrc(it.lrc).then(lines => {
+    if (LY.key !== key) return;
+    if (!lines.length) return lyMsg('歌詞檔裡沒有時間標記');
+    LY.lines = lines;
+    $('lyrics').replaceChildren(...lines.map(l => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = l.words || '♪';
+      b.onclick = () => { LY.free = 0; jumpTo(l.t); };
+      return b;
+    }));
+    $('lyrics').scrollTop = 0;
+    lyTick();
+  }).catch(() => { if (LY.key === key) { LY.bad = true; lyMsg('歌詞載入失敗，點這裡再試一次'); } });
+}
+function lyMsg(t) { const p = document.createElement('p'); p.textContent = t; p.onclick = () => { if (LY.bad) lyrics(true); }; $('lyrics').replaceChildren(p); }
+function jumpTo(t) {
+  if (loading) loadAt = startAt = t;
+  else if (!el.getAttribute('src') || el.dataset.quiet || el.error || !el.readyState) { unlock(); start(t); }
+  else { startAt = 0; seekTo(t); drawTime(); lyTick(); }
+}
+function lyTick() {             // 唱到哪句就亮哪句
+  if (!LY.lines.length || document.hidden || $('lyricBox').hidden) return;
+  const t = position() + .2;
+  let n = -1;
+  while (n + 1 < LY.lines.length && LY.lines[n + 1].t <= t) n++;
+  const rows = $('lyrics').children, back = LY.free && Date.now() > LY.free;
+  if (n === LY.at && !back) return;
+  if (n !== LY.at) { rows[LY.at]?.classList.remove('on'); rows[n]?.classList.add('on'); LY.at = n; }
+  if (LY.free && !back) return;   // 手指正在翻歌詞，先不要搶
+  LY.free = 0;
+  center();
+}
+function center(now) {
+  const box = $('lyrics'), r = box.children[Math.max(0, LY.at)];
+  if (r) box.scrollTo({ top: r.offsetTop - (box.clientHeight - r.offsetHeight) / 2, behavior: now ? 'auto' : 'smooth' });
+}
+setInterval(lyTick, 150);
+for (const t of ['touchmove', 'wheel']) $('lyrics').addEventListener(t, () => { LY.free = Date.now() + 4000; }, { passive: true });
+function lyFull(on) {
+  document.body.classList.toggle('lyfull', on);
+  document.body.style.setProperty('--foot', $('player').offsetHeight + 'px');
+  $('lyFs').setAttribute('aria-label', on ? '縮小歌詞' : '放大歌詞');
+  $('lyFsPath').setAttribute('d', on ? 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5' : 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5');
+  if (LY.lines.length) center(true);
+}
+$('lyFs').onclick = () => lyFull(!document.body.classList.contains('lyfull'));
+const LYSIZE = [18, 22, 27, 33];
+function lySize(n) { opt.lySize = n % LYSIZE.length; store.set('lySize', opt.lySize); $('lyrics').style.fontSize = LYSIZE[opt.lySize] + 'px'; if (LY.lines.length) center(true); }
+lySize(store.get('lySize', 1));
+$('lySize').onclick = () => lySize(opt.lySize + 1);
+addEventListener('resize', () => { if (!$('lyricBox').hidden) lyFull(document.body.classList.contains('lyfull')); });
+
 /* ---------- 播放列 ---------- */
 let dragging = false;
 function paint() {
   setBusy('media', busy.media);
   const it = current();
   $('player').hidden = !it;
+  lyrics();
   if (!it) return;
   const on = wantPlay && !(!loading && el.paused && el.readyState > 2);
   $('nowTitle').textContent = title(it);
@@ -583,6 +683,7 @@ try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } ca
 function screenOn() {    // 解鎖：聲音不動，只把畫面接回來；聲音真的停了才重播
   if (!current()) return;
   if (hold || (onAir && onAir !== current().id)) { hold = ''; return start(0, true); }
+  if (LY.bad) lyrics(true);
   picture();
   if (!wantPlay) return;
   stuckAt = Date.now() - 9000;
@@ -702,13 +803,13 @@ $('resumeBtn').onclick = () => {
   offer = 0;
   $('resumeBar').hidden = true;
 };
-$('menuBtn').onclick = () => { $('audioOnly').checked = opt.audioOnly; $('account').textContent = SERVER ? '用通關密碼登入，會自動續期' : store.get('mail', '') && '目前帳號：' + store.get('mail', ''); $('folderError').hidden = true; $('menu').showModal(); };
+$('menuBtn').onclick = () => { $('audioOnly').checked = opt.audioOnly; $('showLyrics').checked = opt.lyrics; $('account').textContent = SERVER ? '用通關密碼登入，會自動續期' : store.get('mail', '') && '目前帳號：' + store.get('mail', ''); $('folderError').hidden = true; $('menu').showModal(); };
 for (const [n, m] of [['a', audio], ['v', video]])
   for (const t of ['play', 'pause', 'playing', 'waiting', 'stalled', 'error', 'ended', 'seeking'])
     m.addEventListener(t, () => note(`${n}.${t} ${m.currentTime.toFixed(1)} rs${m.readyState}${m.error ? ' e' + m.error.code : ''}`));
 document.addEventListener('visibilitychange', () => note(document.hidden ? 'HIDDEN' : 'VISIBLE'));
 $('copyLog').onclick = async () => {
-  const t = ['v9 ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size}`, ...logs].join('\n');
+  const t = ['v11 ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size}`, ...logs].join('\n');
   try { await navigator.clipboard.writeText(t); toast('已複製，貼給 Claude 就可以'); } catch { toast('複製失敗，請再按一次'); }
 };
 $('closeMenu').onclick = () => $('menu').close();
@@ -716,6 +817,7 @@ $('audioOnly').onchange = e => {
   opt.audioOnly = e.target.checked; store.set('audioOnly', opt.audioOnly);
   if (current()?.kind === 'video' && el.getAttribute('src')) picture();
 };
+$('showLyrics').onchange = e => { opt.lyrics = e.target.checked; store.set('lyrics', opt.lyrics); lyrics(); };
 $('setHere').onclick = () => { const f = path[path.length - 1]; store.set('home', f); $('menu').close(); openPath([f]); toast(`首頁設成「${f.name}」`); };
 $('folderForm').onsubmit = async e => {
   e.preventDefault();
@@ -809,6 +911,7 @@ function boot() {
   }
   const home = store.get('home', ROOT);
   const p = store.get('path', null);
-  openPath(p?.length ? p : [home]);
+  const go = p?.length ? p : [home];
+  openPath(SERVER && go[0].id !== ROOT.id ? [ROOT, ...go] : go);   // 分享了好幾個資料夾時，按左上角能回到總表
   if (!SERVER && !store.get('mail', '')) drive('about', { fields: 'user(emailAddress)' }).then(j => store.set('mail', j.user.emailAddress)).catch(() => {});
 }
