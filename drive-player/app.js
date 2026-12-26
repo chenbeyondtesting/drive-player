@@ -426,8 +426,7 @@ addEventListener('offline', () => { if (path.length) render(); });
 addEventListener('online', () => { netDown = false; if (path.length) $('search').value ? render() : openPath(path); });
 
 /* ---------- 播放 ---------- */
-const video = $('video');
-let audio = $('audio'), spare = $('audio2');      // 兩個輪流：一個在播，另一個先把下一首載入好
+const video = $('video'), audio = $('audio');
 const opt = { shuffle: store.get('shuffle', false), loop: store.get('loop', 'off'), lyrics: store.get('lyrics', true) };
 let queue = [], qi = -1, el = audio, startAt = 0, fails = 0, unlocked = false, wantPlay = false, skipTimer = 0, offer = 0;
 const current = () => queue[qi];
@@ -492,7 +491,7 @@ async function keepAwake() {   // 靜音影片不會讓螢幕保持亮著，看�
 }
 /* iPhone 在歌曲「自然播完」時會收回播放權，鎖屏時下一首就起不來。
    所以讓元件一直循環，偵測到跳回開頭的瞬間換歌，權限就不會斷。 */
-audio.loop = spare.loop = true;
+audio.loop = true;
 let lastT = 0, manualAt = 0, stuckAt = 0, stuckT = -1, rescues = 0, tickT = -1, tickAt = 0;
 const seekTo = t => { manualAt = Date.now(); lastT = t; el.currentTime = t; lastJump = 0; jumpGap = 1500; };
 const position = () => startAt || el.currentTime || 0;
@@ -517,7 +516,7 @@ let loading = '', loadAt;
 let speed = 1;
 function setSpeed(v) {
   speed = v;
-  for (const m of [audio, spare, video]) { m.preservesPitch = true; m.defaultPlaybackRate = v; m.playbackRate = v; }
+  for (const m of [audio, video]) { m.preservesPitch = true; m.defaultPlaybackRate = v; m.playbackRate = v; }
   $('speed').value = $('vSpeed').value = String(v);
   lastJump = 0; jumpGap = 1500;
 }
@@ -526,7 +525,7 @@ for (const id of ['speed', 'vSpeed']) {
   $(id).value = '1';
   $(id).onchange = e => { setSpeed(+e.target.value); wake(); };
 }
-for (const m of [audio, spare, video]) m.addEventListener('loadedmetadata', () => { if (m.playbackRate !== speed) m.playbackRate = speed; });
+for (const m of [audio, video]) m.addEventListener('loadedmetadata', () => { if (m.playbackRate !== speed) m.playbackRate = speed; });
 /* 問題紀錄：只記動作和時間，不含歌名和登入資料 */
 const logs = [], before = store.get('logs', []);        // 網頁被 iPhone 關掉重開時，上一次的紀錄還在
 const note = t => { logs.push(`${new Date().toTimeString().slice(0, 8)}.${String(Date.now() % 1000).padStart(3, '0')} ${t}`); if (logs.length > 250) logs.shift(); store.set('logs', logs.slice(-120)); };
@@ -654,52 +653,7 @@ function unlock() {
   if (unlocked) return;
   unlocked = true;
   const wav = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
-  for (const m of [video, spare, audio]) { m.dataset.quiet = '1'; m.src = wav; m.play().catch(() => {}); }
-}
-/* 換歌不留空檔。鎖屏時只要聲音停下來，iPhone 幾秒內就會讓網頁睡著，下一首會卡在讀檔。
-   所以下一首在這首還在播時就先載入好；換過去時舊的先留著，等新的真的出聲才關。 */
-let primeNo = 0, tail = null, tailTimer = 0;
-function prime() {
-  const nx = queue[qi + 1] || (opt.loop === 'all' && !opt.shuffle ? queue[0] : null);
-  if (!nx || !unlocked || tail || hold || opt.loop === 'one' || nx.id === onAir || nx.size > WHOLE || !blobs.has(nx.id) || spare.dataset.id === nx.id) return;
-  const no = ++primeNo, m = spare, end = () => { if (no === primeNo && m === spare) { m.pause(); m.currentTime = 0; m.muted = false; } };
-  note('prime');
-  m.dataset.id = nx.id;
-  delete m.dataset.quiet;
-  m.muted = true;
-  m.src = source(nx);
-  m.play().then(end).catch(e => { note('prime ' + e.name); if (no === primeNo && m === spare) m.muted = false; });
-}
-function dropTail() {
-  clearInterval(tailTimer);
-  if (!tail) return;
-  const m = tail;
-  tail = null;
-  m.pause();
-  m.muted = false;
-}
-function switchTo(it) {
-  dropTail();
-  primeNo++;
-  const old = audio, now = spare;
-  if (now.dataset.id !== it.id || !now.getAttribute('src') || now.error) now.src = source(it);
-  else if (now.currentTime > 0) now.currentTime = 0;
-  now.muted = false;
-  now.dataset.id = old.dataset.id = '';
-  audio = el = now;
-  spare = old;
-  if (old.paused) return;
-  tail = old;
-  old.muted = true;
-  const done = () => { if (tail === old) dropTail(); };
-  now.addEventListener('playing', done, { once: true });
-  let n = 0;
-  tailTimer = setInterval(() => {
-    if (tail !== old || !document.hidden || !wantPlay || (!now.paused && now.currentTime > 0 && now.readyState > 2)) return done();
-    if (++n < 2) return;
-    if (n === 2) { note('tail on'); old.muted = false; }          // 新的還沒出聲：讓舊的繼續播，網頁才不會睡著
-    if (n % 3 === 2) { note('retry'); now.src = source(it); now.play().catch(() => {}); }
-  }, 1200);
+  for (const m of [video, audio]) { m.dataset.quiet = '1'; m.src = wav; m.play().catch(() => {}); }
 }
 const source = it => blobs.get(it.id) || `${HERE}media/${encodeURIComponent(it.id)}?size=${it.size}`;
 function start(at, now, keep) {
@@ -732,17 +686,16 @@ function start(at, now, keep) {
       else { wantPlay = false; paint(); toast('載入失敗，請再按一次播放'); }
     });
   }
-  const swap = !at && onAir && onAir !== it.id && blobs.has(it.id) && (spare.dataset.id === it.id || (document.hidden && !audio.paused));
-  if (swap) switchTo(it); else { dropTail(); el.pause(); }
+  el.pause();
   lastT = 0; tickT = -1; tickAt = Date.now(); stuckT = -1; stuckAt = Date.now();
   delete el.dataset.quiet;
   startAt = at ?? 0;
   setBusy('media', `載入中…\n${title(it)}`);
   loading = '';
   onAir = it.id;
-  note('start ' + (swap ? 'ready' : blobs.has(it.id) ? 'whole' : 'stream') + ' ' + Math.round(it.size / 1e6) + 'MB');
+  note('start ' + (blobs.has(it.id) ? 'whole' : 'stream') + ' ' + Math.round(it.size / 1e6) + 'MB');
   if (!blobs.has(it.id) && it.size <= TEE) grab(it);   // 先開始下載，播放直接讀同一份
-  if (!swap) el.src = source(it);
+  el.src = source(it);
   el.play().catch(e => {
     note('play ' + e.name);
     if (document.hidden && e.name !== 'AbortError') for (const ms of [300, 1200, 4000]) setTimeout(() => { if (wantPlay && el.paused && onAir === it.id) el.play().catch(() => {}); }, ms);
@@ -792,7 +745,7 @@ function toggle() {
   if (onAir !== current().id && onAir && el.getAttribute('src')) { hold = ''; return start(0, true); }
   if (!el.getAttribute('src') || el.dataset.quiet || el.error) { unlock(); return start(startAt); }
   if (el.paused) { if (!valid() && !have(current())) { startAt = el.currentTime; return needLogin(); } wantPlay = true; el.play().catch(() => {}); }
-  else { wantPlay = false; dropTail(); el.pause(); }
+  else { wantPlay = false; el.pause(); }
 }
 async function failed() {
   const it = current(), at = position(), local = blobs.has(it?.id) && [3, 4].includes(el.error?.code);
@@ -841,7 +794,7 @@ function giveUp(it, why) {
 }
 
 let lastSave = 0;
-for (const m of [video, audio, spare]) {
+for (const m of [video, audio]) {
   const mine = fn => () => { if (m === el && !m.dataset.quiet && m.getAttribute('src')) fn(); };
   m.addEventListener('loadedmetadata', mine(() => {
     if (startAt > 1 && startAt < m.duration - 1) seekTo(startAt);
@@ -866,7 +819,6 @@ for (const m of [video, audio, spare]) {
     if (navigator.mediaSession?.setPositionState && isFinite(m.duration)) try { navigator.mediaSession.setPositionState({ duration: m.duration, position: Math.min(m.currentTime, m.duration), playbackRate: speed }); } catch {}
     if (SERVER && !valid(6e5) && navigator.onLine !== false && Date.now() - renewTry > 30000) { renewTry = Date.now(); renew(); }
     if (m.currentTime > 1.5) preload();
-    if (m.currentTime > 4) prime();
     drawTime();
     if (offer && el.currentTime > 12) { offer = 0; $('resumeBar').hidden = true; }
     if (busy.media && !el.seeking && el.readyState > 2 && el.currentTime !== tickT) setBusy('media', '');
@@ -1035,7 +987,7 @@ function mediaKeys() {
   if (!('mediaSession' in navigator)) return;
   const on = (a, f) => { try { navigator.mediaSession.setActionHandler(a, f); } catch {} };
   on('play', () => { if (el.paused) toggle(); });
-  on('pause', () => { wantPlay = false; dropTail(); el.pause(); paint(); });
+  on('pause', () => { wantPlay = false; el.pause(); paint(); });
   on('seekbackward', null); on('seekforward', null);
   on('previoustrack', () => step(-1)); on('nexttrack', () => step(1));
   on('seekto', e => { seekTo(e.seekTime); });
@@ -1046,7 +998,6 @@ try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } ca
 /* ---------- 鎖屏與解鎖 ---------- */
 function screenOn() {    // 解鎖：聲音不動，只把畫面接回來；聲音真的停了才重播
   if (!current()) return;
-  dropTail();
   if (hold || (onAir && onAir !== current().id)) { hold = ''; return start(0, true); }
   if (LY.bad) lyrics(true);
   picture();
@@ -1170,12 +1121,12 @@ $('resumeBtn').onclick = () => {
   $('resumeBar').hidden = true;
 };
 $('menuBtn').onclick = () => { $('showLyrics').checked = opt.lyrics; $('dlInfo').textContent = savedText(); $('dlClear').hidden = !saved.size; $('account').textContent = SERVER ? '用通關密碼登入，會自動續期' : store.get('mail', '') && '目前帳號：' + store.get('mail', ''); $('folderError').hidden = true; $('menu').showModal(); };
-for (const [n, m] of [['a', audio], ['b', spare], ['v', video]])
+for (const [n, m] of [['a', audio], ['v', video]])
   for (const t of ['play', 'pause', 'playing', 'waiting', 'stalled', 'error', 'ended', 'seeking'])
     m.addEventListener(t, () => note(`${n}.${t} ${m.currentTime.toFixed(1)} rs${m.readyState}${m.error ? ' e' + m.error.code : ''}`));
 document.addEventListener('visibilitychange', () => note(document.hidden ? 'HIDDEN' : 'VISIBLE'));
 $('copyLog').onclick = async () => {
-  const t = ['v17 ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size} loop=${opt.loop} ${qi + 1}/${queue.length}`, ...before, '--- 重新開啟 ---', ...logs].join('\n');
+  const t = ['v18 ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size} loop=${opt.loop} ${qi + 1}/${queue.length}`, ...before, '--- 重新開啟 ---', ...logs].join('\n');
   try { await navigator.clipboard.writeText(t); toast('已複製，貼給 Claude 就可以'); } catch { toast('複製失敗，請再按一次'); }
 };
 $('closeMenu').onclick = () => $('menu').close();
@@ -1199,7 +1150,7 @@ $('folderForm').onsubmit = async e => {
 };
 $('logout').onclick = async () => {
   hold = onAir = '';
-  dropTail(); el.pause(); queue = []; qi = -1; token = null;
+  el.pause(); queue = []; qi = -1; token = null;
   await kv('readwrite', s => s.delete('token'));
   stopDl();
   await box('readwrite', ['lists'], t => t.objectStore('lists').clear()).catch(() => {});
