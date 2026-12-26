@@ -498,9 +498,10 @@ const position = () => startAt || el.currentTime || 0;
 function wrapped() {
   const d = el.duration, t = el.currentTime;
   if (!isFinite(d) || Date.now() - manualAt < 1000) return false;
-  return lastT > Math.min(3, d * .6) && d - lastT < 15 && t < Math.min(1.5, d * .3);
+  return lastT > Math.min(3, d * .6) && t < lastT - Math.min(1, d * .3);     // 鎖屏時回報很稀疏，所以只要沒人拉進度卻往回跳，就是播完了
 }
 function finish() {
+  note('finish ' + lastT.toFixed(1));
   lastT = 0;
   setPos(current(), 0);
   if (opt.loop !== 'one') step(1, true);
@@ -526,8 +527,8 @@ for (const id of ['speed', 'vSpeed']) {
 }
 for (const m of [audio, video]) m.addEventListener('loadedmetadata', () => { if (m.playbackRate !== speed) m.playbackRate = speed; });
 /* 問題紀錄：只記動作和時間，不含歌名和登入資料 */
-const logs = [];
-const note = t => { logs.push(`${new Date().toTimeString().slice(0, 8)}.${String(Date.now() % 1000).padStart(3, '0')} ${t}`); if (logs.length > 250) logs.shift(); };
+const logs = [], before = store.get('logs', []);        // 網頁被 iPhone 關掉重開時，上一次的紀錄還在
+const note = t => { logs.push(`${new Date().toTimeString().slice(0, 8)}.${String(Date.now() % 1000).padStart(3, '0')} ${t}`); if (logs.length > 250) logs.shift(); store.set('logs', logs.slice(-120)); };
 let onAir = '', hold = '';     // onAir：現在真正在出聲的那首；hold：鎖屏時等著換過去的那首
 function wanted() {            // 要準備好的歌：這首、後兩首，上一首有就留著
   const at = k => queue[qi + k] || (opt.loop === 'all' && !opt.shuffle && queue.length > 2 ? queue[(qi + k + queue.length) % queue.length] : null);
@@ -538,6 +539,10 @@ function wanted() {            // 要準備好的歌：這首、後兩首，上�
     sum += it.size;
     if (out.length > 1 && sum > 2.6e8) break;
     out.push(it);
+  }
+  for (let k = 3; k <= 8 && sum < 5e7; k++) {      // 下載過的歌多準備幾首，鎖屏時就不用再去讀
+    const it = at(k);
+    if (it && saved.has(it.id) && !out.includes(it)) { out.push(it); sum += it.size; }
   }
   return out;
 }
@@ -554,7 +559,13 @@ const opening = new Map();
 function fromPhone(it) {
   if (!opening.has(it.id)) opening.set(it.id, (async () => {
     try {
-      const buf = await box('readonly', ['data'], t => t.objectStore('data').get(it.id));
+      let buf, why;
+      for (let k = 0; k < 4 && !buf; k++) {           // 鎖屏時 iPhone 有時會暫時不給讀，多試幾次
+        if (k) await new Promise(f => setTimeout(f, 300 * k));
+        try { why = ''; buf = await box('readonly', ['data'], t => t.objectStore('data').get(it.id)); if (!buf) break; }
+        catch (e) { why = e?.name || 'db'; note('db ' + why); }
+      }
+      if (why) return fetchWhole(it);                 // 暫時讀不到：先從網路拿，手機裡的留著
       if (!buf) throw 0;
       if (!blobs.has(it.id) && wanted().some(x => x.id === it.id)) blobs.set(it.id, URL.createObjectURL(new Blob([buf], { type: typeOf(it, saved.get(it.id)?.type || 'audio/mp4') })));
       setTimeout(preload);
@@ -655,7 +666,7 @@ function start(at, now, keep) {
   if (!keep) { $('resumeBar').hidden = true; offer = 0; }
   if (navigator.onLine === false && !have(it)) { el.pause(); wantPlay = false; startAt = at ?? 0; paint(); return toast('沒有網路，這首還沒下載'); }
   if (!valid() && !have(it)) { startAt = at ?? 0; paint(); saveLast(); return needLogin(); }
-  if (!blobs.has(it.id) && (saved.has(it.id) || !navigator.serviceWorker?.controller || (it.size <= WHOLE && !now))) {   // 先整首抓好再播
+  if (!blobs.has(it.id) && ((saved.has(it.id) && !now) || !navigator.serviceWorker?.controller || (it.size <= WHOLE && !now))) {   // 先整首抓好再播
     note('load ' + Math.round(it.size / 1e6) + 'MB');
     loading = it.id;
     loadAt = at;
@@ -685,7 +696,10 @@ function start(at, now, keep) {
   note('start ' + (blobs.has(it.id) ? 'whole' : 'stream') + ' ' + Math.round(it.size / 1e6) + 'MB');
   if (!blobs.has(it.id) && it.size <= TEE) grab(it);   // 先開始下載，播放直接讀同一份
   el.src = source(it);
-  el.play().catch(e => { if (e.name === 'NotAllowedError' && !document.hidden) { wantPlay = false; paint(); toast('請按播放鍵開始'); } });
+  el.play().catch(e => {
+    note('play ' + e.name);
+    if (document.hidden && e.name !== 'AbortError') for (const ms of [300, 1200, 4000]) setTimeout(() => { if (wantPlay && el.paused && onAir === it.id) el.play().catch(() => {}); }, ms);
+    if (e.name === 'NotAllowedError' && !document.hidden) { wantPlay = false; paint(); toast('請按播放鍵開始'); } });
   picture(true);
   prune();
   paint();
@@ -1112,7 +1126,7 @@ for (const [n, m] of [['a', audio], ['v', video]])
     m.addEventListener(t, () => note(`${n}.${t} ${m.currentTime.toFixed(1)} rs${m.readyState}${m.error ? ' e' + m.error.code : ''}`));
 document.addEventListener('visibilitychange', () => note(document.hidden ? 'HIDDEN' : 'VISIBLE'));
 $('copyLog').onclick = async () => {
-  const t = ['v15 ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size}`, ...logs].join('\n');
+  const t = ['v16 ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size} loop=${opt.loop} ${qi + 1}/${queue.length}`, ...before, '--- 重新開啟 ---', ...logs].join('\n');
   try { await navigator.clipboard.writeText(t); toast('已複製，貼給 Claude 就可以'); } catch { toast('複製失敗，請再按一次'); }
 };
 $('closeMenu').onclick = () => $('menu').close();
