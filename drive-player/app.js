@@ -497,14 +497,14 @@ const seekTo = t => { manualAt = Date.now(); lastT = t; el.currentTime = t; last
 const position = () => startAt || el.currentTime || 0;
 function wrapped() {
   const d = el.duration, t = el.currentTime;
-  if (!isFinite(d) || Date.now() - manualAt < 1000) return false;
+  if (tape.on || !isFinite(d) || Date.now() - manualAt < 1000) return false;
   return lastT > Math.min(3, d * .6) && t < lastT - Math.min(1, d * .3);     // 鎖屏時回報很稀疏，所以只要沒人拉進度卻往回跳，就是播完了
 }
 function finish() {
   note('finish ' + lastT.toFixed(1));
   lastT = 0;
   setPos(current(), 0);
-  if (opt.loop !== 'one') step(1, true);
+  if (opt.loop !== 'one' || tape.on) step(1, true);
 }
 /* 把正在播的和下一首整首抓好，鎖屏、換歌、斷線時就不必等網路 */
 const LY = { key: '', lines: [], at: -1, free: 0, bad: false };
@@ -531,7 +531,7 @@ const logs = [], before = store.get('logs', []);        // 網頁被 iPhone 關�
 const note = t => { logs.push(`${new Date().toTimeString().slice(0, 8)}.${String(Date.now() % 1000).padStart(3, '0')} ${t}`); if (logs.length > 250) logs.shift(); store.set('logs', logs.slice(-120)); };
 let onAir = '', hold = '';     // onAir：現在真正在出聲的那首；hold：鎖屏時等著換過去的那首
 function wanted() {            // 要準備好的歌：這首、後兩首，上一首有就留著
-  const at = k => queue[qi + k] || (opt.loop === 'all' && !opt.shuffle && queue.length > 2 ? queue[(qi + k + queue.length) % queue.length] : null);
+  const at = k => queue[qi + k] || (opt.loop === 'all' && queue.length > 2 ? queue[(qi + k + queue.length) % queue.length] : null);
   const out = [];
   let sum = 0;
   for (const it of [at(0), at(1), at(2), at(-1)]) {
@@ -686,17 +686,22 @@ function start(at, now, keep) {
       else { wantPlay = false; paint(); toast('載入失敗，請再按一次播放'); }
     });
   }
-  el.pause();
+  const one = blobs.has(it.id) && tape.can(it);
+  if (!one) el.pause();
   lastT = 0; tickT = -1; tickAt = Date.now(); stuckT = -1; stuckAt = Date.now();
   delete el.dataset.quiet;
   startAt = at ?? 0;
   setBusy('media', `載入中…\n${title(it)}`);
   loading = '';
   onAir = it.id;
-  note('start ' + (blobs.has(it.id) ? 'whole' : 'stream') + ' ' + Math.round(it.size / 1e6) + 'MB');
+  note('start ' + (one ? 'tape' : blobs.has(it.id) ? 'whole' : 'stream') + ' ' + Math.round(it.size / 1e6) + 'MB');
   if (!blobs.has(it.id) && it.size <= TEE) grab(it);   // 先開始下載，播放直接讀同一份
-  el.src = source(it);
-  el.play().catch(e => {
+  if (one) {
+    startAt = 0;
+    manualAt = Date.now();
+    tape.go(it, at || 0).then(ok => { if (!ok && current() === it && wantPlay) { note('tape no'); start(at, true, true); } });
+  } else el.src = source(it);
+  if (!one) el.play().catch(e => {
     note('play ' + e.name);
     if (document.hidden && e.name !== 'AbortError') for (const ms of [300, 1200, 4000]) setTimeout(() => { if (wantPlay && el.paused && onAir === it.id) el.play().catch(() => {}); }, ms);
     if (e.name === 'NotAllowedError' && !document.hidden) { wantPlay = false; paint(); toast('請按播放鍵開始'); } });
@@ -706,6 +711,45 @@ function start(at, now, keep) {
   render();
   saveLast();
 }
+/* 接成一條的播放：換歌時只更新畫面，聲音不用停 */
+const tape = new Tape(audio, {
+  note,
+  async bytes(it) {
+    for (let k = 0; k < 2; k++) {
+      if (!blobs.has(it.id)) await grab(it);
+      if (blobs.has(it.id)) try { return await (await fetch(blobs.get(it.id))).arrayBuffer(); } catch {}
+    }
+    throw new TypeError('no data');
+  },
+  near: it => have(it) || (it === wanted()[1] && !grabbing && Date.now() > graceUntil),
+  next(it) {                     // 這首之後該播哪首
+    if (opt.loop === 'one') return it;
+    let n = queue.findIndex(x => x.id === it.id), left = queue.length;
+    if (n < 0) return null;
+    do {
+      if (++n >= queue.length) { if (opt.loop === 'off') return null; n = 0; }
+    } while (off() && !have(queue[n]) && --left > 0);
+    return queue[n];
+  },
+  cross(it) {
+    note('cross');
+    if (hold && hold !== it.id) return;
+    hold = '';
+    const n = queue.findIndex(x => x.id === it.id);
+    if (n >= 0) qi = n;
+    onAir = it.id;
+    lastT = startAt = 0; fails = rescues = 0; retried = '';
+    if (LY.at >= 0) { $('lyrics').children[LY.at]?.classList.remove('on'); LY.at = -1; }
+    picture(); prune(); paint(); render(); saveLast(); mediaKeys();
+    preload();
+  },
+  landed(it) {
+    lastT = 0; manualAt = Date.now();
+    if (wantPlay && el.paused) el.play().catch(e => { note('play ' + e.name); if (e.name === 'NotAllowedError' && !document.hidden) { wantPlay = false; paint(); toast('請按播放鍵開始'); } });
+    if (!el.paused && el.readyState > 2) { setBusy('media', ''); paint(); }
+  },
+  broken(it) { if (current() === it || onAir === it.id) { note('tape broken'); start(position(), true, true); } },
+});
 /* 鎖屏時下一首還沒抓好：現在這首先繼續播（一停 iPhone 就會讓網頁睡著），抓好立刻換 */
 function waitThenSwitch(it, at) {
   hold = it.id;
@@ -748,6 +792,7 @@ function toggle() {
   else { wantPlay = false; el.pause(); }
 }
 async function failed() {
+  if (tape.on) { const it = current(), at = position(); note('tape err ' + (el.error?.message || '')); tape.bad.add(it.id); return start(at, true, true); }
   const it = current(), at = position(), local = blobs.has(it?.id) && [3, 4].includes(el.error?.code);
   startAt = at;
   if (local) {                   // 檔案就在手機裡卻解不開：跟網路無關，丟掉這份重抓一次
@@ -1123,10 +1168,10 @@ $('resumeBtn').onclick = () => {
 $('menuBtn').onclick = () => { $('showLyrics').checked = opt.lyrics; $('dlInfo').textContent = savedText(); $('dlClear').hidden = !saved.size; $('account').textContent = SERVER ? '用通關密碼登入，會自動續期' : store.get('mail', '') && '目前帳號：' + store.get('mail', ''); $('folderError').hidden = true; $('menu').showModal(); };
 for (const [n, m] of [['a', audio], ['v', video]])
   for (const t of ['play', 'pause', 'playing', 'waiting', 'stalled', 'error', 'ended', 'seeking'])
-    m.addEventListener(t, () => note(`${n}.${t} ${m.currentTime.toFixed(1)} rs${m.readyState}${m.error ? ' e' + m.error.code : ''}`));
+    m.addEventListener(t, () => (t !== 'stalled' || m.readyState < 3) && note(`${n}.${t} ${m.currentTime.toFixed(1)} rs${m.readyState}${m.error ? ' e' + m.error.code : ''}`));
 document.addEventListener('visibilitychange', () => note(document.hidden ? 'HIDDEN' : 'VISIBLE'));
 $('copyLog').onclick = async () => {
-  const t = [VERSION + ' ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size} loop=${opt.loop} ${qi + 1}/${queue.length}`, ...before, '--- 重新開啟 ---', ...logs].join('\n');
+  const t = [VERSION + ' ' + (tape.managed ? 'managed ' : tape.MS ? 'plain ' : 'none ') + (tape.on ? 'tape ' : 'file ') + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size} loop=${opt.loop} ${qi + 1}/${queue.length}`, ...before, '--- 重新開啟 ---', ...logs].join('\n');
   try { await navigator.clipboard.writeText(t); toast('已複製，貼給 Claude 就可以'); } catch { toast('複製失敗，請再按一次'); }
 };
 $('closeMenu').onclick = () => $('menu').close();
@@ -1190,7 +1235,7 @@ addEventListener('pagehide', saveLast);
 addEventListener('pageshow', e => { if (e.persisted) setBusy('page', ''); });
 document.addEventListener('visibilitychange', () => { if (document.hidden) { saveLast(); keepAwake(); } else screenOn(); });
 
-const VERSION = 'v19';
+const VERSION = 'v20';
 $('ver').textContent = VERSION;
 /* ---------- 啟動 ---------- */
 (async () => {
