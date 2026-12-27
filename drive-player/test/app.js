@@ -724,7 +724,7 @@ const tape = new Tape(audio, {
   near: it => have(it) || (it === wanted()[1] && !grabbing && Date.now() > graceUntil),
   next(it) {                     // 這首之後該播哪首
     if (opt.loop === 'one') return it;
-    let n = queue.indexOf(it), left = queue.length;
+    let n = queue.findIndex(x => x.id === it.id), left = queue.length;
     if (n < 0) return null;
     do {
       if (++n >= queue.length) { if (opt.loop === 'off') return null; n = 0; }
@@ -733,14 +733,15 @@ const tape = new Tape(audio, {
   },
   cross(it) {
     note('cross');
-    if (hold && hold !== it.id) return;
+    if (hold && hold !== it.id) { onAir = it.id; return paint(); }
     hold = '';
-    const n = queue.indexOf(it);
+    const n = queue.findIndex(x => x.id === it.id);
     if (n >= 0) qi = n;
     onAir = it.id;
+    way++;
     lastT = startAt = 0; fails = rescues = 0; retried = '';
     if (LY.at >= 0) { $('lyrics').children[LY.at]?.classList.remove('on'); LY.at = -1; }
-    picture(); prune(); paint(); render(); saveLast(); mediaKeys();
+    picture(); prune(); paint(); render(); saveLast(); mediaKeys(); refreshWay();
     preload();
   },
   landed(it) {
@@ -861,7 +862,7 @@ for (const m of [video, audio]) {
     if (hold) return;
     if (wrapped()) return finish();
     lastT = m.currentTime;
-    if (navigator.mediaSession?.setPositionState && isFinite(m.duration)) try { navigator.mediaSession.setPositionState({ duration: m.duration, position: Math.min(m.currentTime, m.duration), playbackRate: speed }); } catch {}
+    if (navigator.mediaSession?.setPositionState && isFinite(m.duration) && !(letter() === 'D' && sentPos)) try { sentPos = true; navigator.mediaSession.setPositionState({ duration: m.duration, position: Math.min(m.currentTime, m.duration), playbackRate: speed }); } catch {}
     if (SERVER && !valid(6e5) && navigator.onLine !== false && Date.now() - renewTry > 30000) { renewTry = Date.now(); renew(); }
     if (m.currentTime > 1.5) preload();
     drawTime();
@@ -994,7 +995,30 @@ $('lyBig').onclick = () => lyResize(1);
 addEventListener('resize', () => { if (!$('lyricBox').hidden) lyFull(document.body.classList.contains('lyfull')); });
 
 /* ---------- 播放列 ---------- */
-let dragging = false;
+let dragging = false, infoTimers = [];
+/* 鎖屏上的歌名：一律寫真正在出聲的那首；按了下一首但還沒載好時，寫在第二行 */
+/* 測試：每次換歌輪流用一種辦法叫 iPhone 刷新鎖屏 */
+let way = -1, sentPos = false;
+const letter = () => way < 0 ? '開始' : 'ABCDEFGH'[way % 8];
+function refreshWay() {
+  const L = letter(), ms = navigator.mediaSession, T = tape;
+  note('way ' + L);
+  sentPos = false;
+  if (L === 'B') lockAgain();
+  if (L === 'C') { ms.metadata = null; ms.playbackState = 'none'; setTimeout(() => { lockInfo(); ms.playbackState = 'playing'; }, 300); }
+  if (L === 'E') T.ct.set.call(el, T.now() + .01);
+  if (L === 'F') { el.playbackRate = speed * 1.01; setTimeout(() => { el.playbackRate = speed; }, 300); }
+  if (L === 'G') { el.pause(); el.play().catch(e => note('G ' + e.name)); }
+}
+function lockInfo() {
+  const it = current(), air = hold && onAir !== it?.id ? queue.find(x => x.id === onAir) : null, now = air || it;
+  if (!now) return;
+  navigator.mediaSession.metadata = new MediaMetadata({ title: letter() + ' ' + title(now), artist: air ? `下一首載入中：${title(it)}` : now.by || path[path.length - 1]?.name || '', artwork: letter() === 'H' ? [] : [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
+}
+function lockAgain() {          // 換歌後再送兩次，免得 iPhone 漏掉
+  infoTimers.forEach(clearTimeout);
+  infoTimers = 'mediaSession' in navigator ? [1000, 4000].map(ms => setTimeout(lockInfo, ms)) : [];
+}
 function paint() {
   setBusy('media', busy.media);
   const it = current();
@@ -1002,7 +1026,7 @@ function paint() {
   lyrics();
   if (!it) return;
   const on = wantPlay && !(!loading && el.paused && el.readyState > 2);
-  $('nowTitle').textContent = title(it) + (it.by ? ' - ' + it.by : '');
+  $('nowTitle').textContent = letter() + ' ' + title(it) + (it.by ? ' - ' + it.by : '');
   $('nowPos').textContent = `${qi + 1} / ${queue.length}`;
   $('playPath').setAttribute('d', on ? 'M8 5v14M16 5v14' : 'M8 5l11 7-11 7z');
   $('playPath').setAttribute('stroke-width', on ? 4 : 2);
@@ -1017,7 +1041,7 @@ function paint() {
   $('loop').setAttribute('aria-label', '循環：' + { off: '關閉', all: '全部', one: '單曲' }[opt.loop]);
   $('loopOne').hidden = opt.loop !== 'one';
   if ('mediaSession' in navigator) {
-    navigator.mediaSession.metadata = new MediaMetadata({ title: title(it), artist: it.by || path[path.length - 1]?.name || '', artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
+    lockInfo();
     navigator.mediaSession.playbackState = on ? 'playing' : 'paused';
   }
 }
@@ -1168,7 +1192,7 @@ $('resumeBtn').onclick = () => {
 $('menuBtn').onclick = () => { $('showLyrics').checked = opt.lyrics; $('dlInfo').textContent = savedText(); $('dlClear').hidden = !saved.size; $('account').textContent = SERVER ? '用通關密碼登入，會自動續期' : store.get('mail', '') && '目前帳號：' + store.get('mail', ''); $('folderError').hidden = true; $('menu').showModal(); };
 for (const [n, m] of [['a', audio], ['v', video]])
   for (const t of ['play', 'pause', 'playing', 'waiting', 'stalled', 'error', 'ended', 'seeking'])
-    m.addEventListener(t, () => note(`${n}.${t} ${m.currentTime.toFixed(1)} rs${m.readyState}${m.error ? ' e' + m.error.code : ''}`));
+    m.addEventListener(t, () => (t !== 'stalled' || m.readyState < 3) && note(`${n}.${t} ${m.currentTime.toFixed(1)} rs${m.readyState}${m.error ? ' e' + m.error.code : ''}`));
 document.addEventListener('visibilitychange', () => note(document.hidden ? 'HIDDEN' : 'VISIBLE'));
 $('copyLog').onclick = async () => {
   const t = [VERSION + ' ' + (tape.managed ? 'managed ' : tape.MS ? 'plain ' : 'none ') + (tape.on ? 'tape ' : 'file ') + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size} loop=${opt.loop} ${qi + 1}/${queue.length}`, ...before, '--- 重新開啟 ---', ...logs].join('\n');
@@ -1235,7 +1259,8 @@ addEventListener('pagehide', saveLast);
 addEventListener('pageshow', e => { if (e.persisted) setBusy('page', ''); });
 document.addEventListener('visibilitychange', () => { if (document.hidden) { saveLast(); keepAwake(); } else screenOn(); });
 
-const VERSION = '測試 1';
+const VERSION = '測試 2';
+opt.loop = 'all';
 $('ver').textContent = VERSION;
 /* ---------- 啟動 ---------- */
 (async () => {

@@ -108,7 +108,7 @@ class Tape {
   /* 讀檔並切段；app.bytes 會從手機裡或記憶體拿整首 */
   open(it) {
     if (!this.files.has(it.id)) {
-      const p = this.app.bytes(it).then(parseM4a);
+      const p = this.app.bytes(it).then(parseM4a).then(f => { const n = f.frags.findIndex(x => x.b >= 40); if (n >= 0) f.frags.length = n + 1; f.dur = f.frags[f.frags.length - 1].b; return f; });     // 測試用：每首只播 40 秒
       this.files.set(it.id, p);
       p.then(f => { p.ready = f; }, e => { this.app.note('parse ' + e.message); this.files.delete(it.id); if (e.name !== 'TypeError') this.bad.add(it.id); });
     }
@@ -126,6 +126,7 @@ class Tape {
   async go(it, at) {
     const near = this.on && !this.land && !at && this.segs.find((s, i) => i > this.segs.indexOf(this.cur) && s.it.id === it.id);
     if (near && this.has(near.start)) {
+      near.it = it;                                   // 清單重新讀過，換成新的那份
       this.cur = near;
       this.ct.set.call(this.el, near.start + .001);
       this.app.note('tape skip');
@@ -218,7 +219,7 @@ class Tape {
     // 循環、隨機或清單改了：後面已接好的如果不對就拿掉
     if (!this.land) for (let k = i + 1; k < this.segs.length; k++) {
       const want = this.app.next(this.segs[k - 1].it);
-      if (want === this.segs[k].it) continue;
+      if (want && want.id === this.segs[k].it.id) continue;
       const from = this.segs[k].start;
       this.app.note('tape replan');
       this.segs.length = k;
