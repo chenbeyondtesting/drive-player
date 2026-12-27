@@ -733,18 +733,18 @@ const tape = new Tape(audio, {
   },
   cross(it) {
     note('cross');
-    if (hold && hold !== it.id) return;
+    if (hold && hold !== it.id) { onAir = it.id; return paint(); }
     hold = '';
     const n = queue.findIndex(x => x.id === it.id);
     if (n >= 0) qi = n;
     onAir = it.id;
     lastT = startAt = 0; fails = rescues = 0; retried = '';
     if (LY.at >= 0) { $('lyrics').children[LY.at]?.classList.remove('on'); LY.at = -1; }
-    picture(); prune(); paint(); render(); saveLast(); mediaKeys();
+    picture(); prune(); paint(); render(); saveLast(); mediaKeys(); lockAgain();
     preload();
   },
   landed(it) {
-    lastT = 0; manualAt = Date.now();
+    lastT = 0; manualAt = Date.now(); lockAgain();
     if (wantPlay && el.paused) el.play().catch(e => { note('play ' + e.name); if (e.name === 'NotAllowedError' && !document.hidden) { wantPlay = false; paint(); toast('請按播放鍵開始'); } });
     if (!el.paused && el.readyState > 2) { setBusy('media', ''); paint(); }
   },
@@ -994,7 +994,17 @@ $('lyBig').onclick = () => lyResize(1);
 addEventListener('resize', () => { if (!$('lyricBox').hidden) lyFull(document.body.classList.contains('lyfull')); });
 
 /* ---------- 播放列 ---------- */
-let dragging = false;
+let dragging = false, infoTimers = [];
+/* 鎖屏上的歌名：一律寫真正在出聲的那首；按了下一首但還沒載好時，寫在第二行 */
+function lockInfo() {
+  const it = current(), air = hold && onAir !== it?.id ? queue.find(x => x.id === onAir) : null, now = air || it;
+  if (!now) return;
+  navigator.mediaSession.metadata = new MediaMetadata({ title: title(now), artist: air ? `下一首載入中：${title(it)}` : now.by || path[path.length - 1]?.name || '', artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
+}
+function lockAgain() {          // 換歌後再送兩次，免得 iPhone 漏掉
+  infoTimers.forEach(clearTimeout);
+  infoTimers = 'mediaSession' in navigator ? [1000, 4000].map(ms => setTimeout(lockInfo, ms)) : [];
+}
 function paint() {
   setBusy('media', busy.media);
   const it = current();
@@ -1017,7 +1027,7 @@ function paint() {
   $('loop').setAttribute('aria-label', '循環：' + { off: '關閉', all: '全部', one: '單曲' }[opt.loop]);
   $('loopOne').hidden = opt.loop !== 'one';
   if ('mediaSession' in navigator) {
-    navigator.mediaSession.metadata = new MediaMetadata({ title: title(it), artist: it.by || path[path.length - 1]?.name || '', artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
+    lockInfo();
     navigator.mediaSession.playbackState = on ? 'playing' : 'paused';
   }
 }
@@ -1235,7 +1245,7 @@ addEventListener('pagehide', saveLast);
 addEventListener('pageshow', e => { if (e.persisted) setBusy('page', ''); });
 document.addEventListener('visibilitychange', () => { if (document.hidden) { saveLast(); keepAwake(); } else screenOn(); });
 
-const VERSION = 'v20';
+const VERSION = 'v21';
 $('ver').textContent = VERSION;
 /* ---------- 啟動 ---------- */
 (async () => {
