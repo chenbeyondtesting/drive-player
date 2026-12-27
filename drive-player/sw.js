@@ -1,7 +1,7 @@
 /* 把 <video>/<audio> 的請求轉給 Google Drive，並加上登入憑證，達成邊播邊載。 */
 importScripts('config.js');
 const API = (self.PLAYER_CONFIG && self.PLAYER_CONFIG.api) || 'https://www.googleapis.com/drive/v3';
-const SHELL = 'shell-v21';
+const SHELL = 'shell-v22';
 const FILES = ['./', 'index.html', 'style.css', 'tape.js', 'app.js', 'config.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 let slowAt = 0;
@@ -126,6 +126,7 @@ self.addEventListener('fetch', e => {
     e.respondWith(media(e.request, decodeURIComponent(rest.slice(6)), +u.searchParams.get('size')).catch(() => Response.error()));
     return;
   }
+  if (u.searchParams.has('song')) { e.respondWith(caches.match(e.request, { ignoreSearch: true }).then(r => r || fetch(e.request))); return; }     // 鎖屏封面：直接用手機裡的
   // 畫面檔案：先抓最新版，沒網路或 4 秒還沒回應就用備份
   const net = fetch(e.request).then(r => {
     if (r.ok && !u.search) { const c = r.clone(); e.waitUntil(caches.open(SHELL).then(k => k.put(e.request, c))); }

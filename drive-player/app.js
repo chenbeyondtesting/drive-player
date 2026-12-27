@@ -861,7 +861,7 @@ for (const m of [video, audio]) {
     if (hold) return;
     if (wrapped()) return finish();
     lastT = m.currentTime;
-    if (navigator.mediaSession?.setPositionState && isFinite(m.duration)) try { navigator.mediaSession.setPositionState({ duration: m.duration, position: Math.min(m.currentTime, m.duration), playbackRate: speed }); } catch {}
+    lockPos();
     if (SERVER && !valid(6e5) && navigator.onLine !== false && Date.now() - renewTry > 30000) { renewTry = Date.now(); renew(); }
     if (m.currentTime > 1.5) preload();
     drawTime();
@@ -994,16 +994,24 @@ $('lyBig').onclick = () => lyResize(1);
 addEventListener('resize', () => { if (!$('lyricBox').hidden) lyFull(document.body.classList.contains('lyfull')); });
 
 /* ---------- 播放列 ---------- */
-let dragging = false, infoTimers = [];
+let dragging = false, infoTimers = [], lockNo = 0, lockText = '';
 /* 鎖屏上的歌名：一律寫真正在出聲的那首；按了下一首但還沒載好時，寫在第二行 */
-function lockInfo() {
+/* iPhone 用封面網址認歌：網址沒變就當成同一首，歌名和進度都不更新。所以每次換歌都給不同的網址（圖一樣） */
+function lockPos() {
+  if (!navigator.mediaSession?.setPositionState || !isFinite(el.duration)) return;
+  try { navigator.mediaSession.setPositionState({ duration: el.duration, position: Math.min(el.currentTime, el.duration), playbackRate: speed }); } catch {}
+}
+function lockInfo(again) {
   const it = current(), air = hold && onAir !== it?.id ? queue.find(x => x.id === onAir) : null, now = air || it;
   if (!now) return;
-  navigator.mediaSession.metadata = new MediaMetadata({ title: title(now), artist: air ? `下一首載入中：${title(it)}` : now.by || path[path.length - 1]?.name || '', artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
+  const by = air ? `下一首載入中：${title(it)}` : now.by || path[path.length - 1]?.name || '', text = now.id + title(now) + by;
+  if (again === true || text !== lockText) { lockText = text; lockNo = (lockNo + 1) % 60; }
+  if (tape.on ? tape.cur?.it.id === now.id : !hold) lockPos();      // 時間要先送，不然歌名會帶著上一首的進度
+  navigator.mediaSession.metadata = new MediaMetadata({ title: title(now), artist: by, artwork: [{ src: 'icon-512.png?song=' + lockNo, sizes: '512x512', type: 'image/png' }] });
 }
-function lockAgain() {          // 換歌後再送兩次，免得 iPhone 漏掉
+function lockAgain() {          // 換歌後再送一次，免得 iPhone 漏掉
   infoTimers.forEach(clearTimeout);
-  infoTimers = 'mediaSession' in navigator ? [1000, 4000].map(ms => setTimeout(lockInfo, ms)) : [];
+  infoTimers = 'mediaSession' in navigator ? [setTimeout(lockInfo, 1000, true)] : [];
 }
 function paint() {
   setBusy('media', busy.media);
@@ -1245,7 +1253,7 @@ addEventListener('pagehide', saveLast);
 addEventListener('pageshow', e => { if (e.persisted) setBusy('page', ''); });
 document.addEventListener('visibilitychange', () => { if (document.hidden) { saveLast(); keepAwake(); } else screenOn(); });
 
-const VERSION = 'v21';
+const VERSION = 'v22';
 $('ver').textContent = VERSION;
 /* ---------- 啟動 ---------- */
 (async () => {
