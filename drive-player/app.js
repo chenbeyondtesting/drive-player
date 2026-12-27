@@ -1126,7 +1126,7 @@ for (const [n, m] of [['a', audio], ['v', video]])
     m.addEventListener(t, () => note(`${n}.${t} ${m.currentTime.toFixed(1)} rs${m.readyState}${m.error ? ' e' + m.error.code : ''}`));
 document.addEventListener('visibilitychange', () => note(document.hidden ? 'HIDDEN' : 'VISIBLE'));
 $('copyLog').onclick = async () => {
-  const t = ['v18 ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size} loop=${opt.loop} ${qi + 1}/${queue.length}`, ...before, '--- 重新開啟 ---', ...logs].join('\n');
+  const t = [VERSION + ' ' + navigator.userAgent, `now a${audio.currentTime.toFixed(1)} ${audio.paused} v${video.currentTime.toFixed(1)} ${video.paused} blobs${blobs.size} loop=${opt.loop} ${qi + 1}/${queue.length}`, ...before, '--- 重新開啟 ---', ...logs].join('\n');
   try { await navigator.clipboard.writeText(t); toast('已複製，貼給 Claude 就可以'); } catch { toast('複製失敗，請再按一次'); }
 };
 $('closeMenu').onclick = () => $('menu').close();
@@ -1190,6 +1190,8 @@ addEventListener('pagehide', saveLast);
 addEventListener('pageshow', e => { if (e.persisted) setBusy('page', ''); });
 document.addEventListener('visibilitychange', () => { if (document.hidden) { saveLast(); keepAwake(); } else screenOn(); });
 
+const VERSION = 'v19';
+$('ver').textContent = VERSION;
 /* ---------- 啟動 ---------- */
 (async () => {
   $('vOrigin').textContent = location.origin;
