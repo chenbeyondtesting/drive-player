@@ -637,6 +637,8 @@ function playList(list, id) {
   unlock();
   fails = 0;
   plain = list;
+  way = -1;
+  { const s = list.filter(x => tape.can(x)), k = Math.max(0, s.findIndex(x => x.id === id)); list = [...s.slice(k), ...s.slice(0, k)].slice(0, 3); opt.shuffle = false; opt.loop = 'all'; id = list[0]?.id; }     // 測試用：只輪流播 3 首，都先載好
   queue = opt.shuffle ? mix(list, id) : list.slice();
   qi = id ? queue.findIndex(x => x.id === id) : off() ? Math.max(0, queue.findIndex(have)) : 0;
   const half = id && current().kind === 'video' ? store.get('pos', {})[id] : 0;
@@ -857,6 +859,7 @@ for (const m of [video, audio]) {
     }, 100);
   }));
   m.addEventListener('ended', mine(finish));
+  m.addEventListener('pause', mine(() => { if (tape.on && wantPlay && !m.ended && m.currentTime > m.duration - .6) { note('stop at end'); setTimeout(() => { if (wantPlay && el.paused) { tape.pump(); el.play().catch(() => {}); } }, 50); } }));
   m.addEventListener('error', mine(failed));
   m.addEventListener('timeupdate', mine(() => {
     if (hold) return;
@@ -999,21 +1002,20 @@ let dragging = false, infoTimers = [];
 /* 鎖屏上的歌名：一律寫真正在出聲的那首；按了下一首但還沒載好時，寫在第二行 */
 /* 測試：每次換歌輪流用一種辦法叫 iPhone 刷新鎖屏 */
 let way = -1, sentPos = false;
-const letter = () => way < 0 ? '開始' : 'ABCDEFGH'[way % 8];
+const letter = () => way < 0 ? '開始' : 'ABCDEFG'[way % 7];
 function refreshWay() {
   const L = letter(), ms = navigator.mediaSession, T = tape;
   note('way ' + L);
   sentPos = false;
   if (L === 'B') lockAgain();
   if (L === 'C') { ms.metadata = null; ms.playbackState = 'none'; setTimeout(() => { lockInfo(); ms.playbackState = 'playing'; }, 300); }
-  if (L === 'E') T.ct.set.call(el, T.now() + .01);
-  if (L === 'F') { el.playbackRate = speed * 1.01; setTimeout(() => { el.playbackRate = speed; }, 300); }
+  if (L === 'E') { el.playbackRate = speed * 1.01; setTimeout(() => { el.playbackRate = speed; }, 300); }
   if (L === 'G') { el.pause(); el.play().catch(e => note('G ' + e.name)); }
 }
 function lockInfo() {
   const it = current(), air = hold && onAir !== it?.id ? queue.find(x => x.id === onAir) : null, now = air || it;
   if (!now) return;
-  navigator.mediaSession.metadata = new MediaMetadata({ title: letter() + ' ' + title(now), artist: air ? `下一首載入中：${title(it)}` : now.by || path[path.length - 1]?.name || '', artwork: letter() === 'H' ? [] : [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
+  navigator.mediaSession.metadata = new MediaMetadata({ title: letter() + ' ' + title(now), artist: air ? `下一首載入中：${title(it)}` : now.by || path[path.length - 1]?.name || '', artwork: letter() === 'F' ? [] : [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
 }
 function lockAgain() {          // 換歌後再送兩次，免得 iPhone 漏掉
   infoTimers.forEach(clearTimeout);
@@ -1259,7 +1261,12 @@ addEventListener('pagehide', saveLast);
 addEventListener('pageshow', e => { if (e.persisted) setBusy('page', ''); });
 document.addEventListener('visibilitychange', () => { if (document.hidden) { saveLast(); keepAwake(); } else screenOn(); });
 
-const VERSION = '測試 2';
+const VERSION = '測試 3';
+setInterval(() => {
+  const b = document.querySelector('.beta'), n = queue.filter(have).length, on = tape.on && !el.paused;
+  b.textContent = !on ? '測試版 3：點任何一首歌開始' : n < queue.length ? `準備中 ${n} / ${queue.length}，先不要鎖屏` : `可以鎖屏了。現在是「${letter()}」`;
+  b.style.background = on && n === queue.length ? '#1f7a43' : '';
+}, 500);
 opt.loop = 'all';
 $('ver').textContent = VERSION;
 /* ---------- 啟動 ---------- */

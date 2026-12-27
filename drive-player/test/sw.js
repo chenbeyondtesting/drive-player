@@ -1,7 +1,7 @@
 /* 把 <video>/<audio> 的請求轉給 Google Drive，並加上登入憑證，達成邊播邊載。 */
 importScripts('config.js');
 const API = (self.PLAYER_CONFIG && self.PLAYER_CONFIG.api) || 'https://www.googleapis.com/drive/v3';
-const SHELL = 'test-shell-2';
+const SHELL = 'test-shell-3';
 const FILES = ['./', 'index.html', 'style.css', 'tape.js', 'app.js', 'config.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 let slowAt = 0;

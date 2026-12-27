@@ -137,6 +137,7 @@ class Tape {
     let f;
     try { f = await this.open(it); } catch { return job !== this.job; }
     if (job !== this.job) return true;                // 等的時候又換了一首
+    if (at > f.dur - 1) at = 0;
     if (!this.MS.isTypeSupported(f.mime)) { this.bad.add(it.id); return false; }
     if (this.on && this.mime !== f.mime) this.close();
     if (!this.on) {
