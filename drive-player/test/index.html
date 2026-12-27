@@ -3,121 +3,101 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="referrer" content="no-referrer">
-<meta name="theme-color" content="#f3f5f1" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#141a17" media="(prefers-color-scheme: dark)">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="影音測試">
 <title>影音測試版</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=t3">
+<style>
+:root{color-scheme:light dark;--bg:#f3f5f1;--ink:#1d2a23;--soft:#5b6a61;--card:#fff;--go:#1f7a43}
+@media(prefers-color-scheme:dark){:root{--bg:#141a17;--ink:#e8eee9;--soft:#a3b1a8;--card:#1f2823;--go:#2c8f54}}
+body{margin:0;background:var(--bg);color:var(--ink);font:18px/1.6 system-ui,sans-serif}
+main{max-width:480px;margin:auto;padding:max(20px,env(safe-area-inset-top)) 20px 32px}
+h1{font-size:24px;margin:8px 0 12px}h1 small{font-size:16px;font-weight:400;color:var(--soft)}
+ol{padding-left:1.4em;margin:0 0 20px}li{margin:6px 0}
+button{font:inherit;border:0;border-radius:12px;min-height:48px;padding:0 20px;cursor:pointer}
+#go{width:100%;min-height:64px;background:var(--go);color:#fff;font-size:22px;font-weight:600}
+#go:disabled{opacity:.55}
+#now{background:var(--card);border-radius:12px;padding:14px 16px;margin:20px 0;min-height:3.2em}
+#copy{background:var(--card);color:var(--ink)}
+</style>
 </head>
 <body>
-<p class="beta">測試版 3：點任何一首歌開始</p>
-
-<main id="setup" class="page" hidden>
-  <h1>我的影音</h1>
-  <p>第一次使用，要先連到你的 Google Drive。</p>
-  <ol class="steps">
-    <li>到 Google Cloud 建立「OAuth 用戶端 ID」時，把下面兩個值貼進去：
-      <div class="field"><span>已授權的 JavaScript 來源</span>
-        <div class="copy"><code id="vOrigin"></code><button type="button" data-copy="vOrigin">複製</button></div></div>
-      <div class="field"><span>已授權的重新導向 URI</span>
-        <div class="copy"><code id="vRedirect"></code><button type="button" data-copy="vRedirect">複製</button></div></div>
-    </li>
-    <li>把拿到的用戶端 ID 貼在這裡：
-      <form id="setupForm">
-        <label class="field"><span>用戶端 ID</span>
-          <input id="clientInput" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="xxxx.apps.googleusercontent.com"></label>
-        <p id="setupError" class="error" role="alert" hidden></p>
-        <button class="primary" type="submit">儲存</button>
-      </form>
-    </li>
+<main>
+  <h1>鎖屏測試 <small id="ver"></small></h1>
+  <ol>
+    <li>按下面的播放，聽到「叮」就鎖屏。</li>
+    <li>每 20 秒換一首：第 1 首叮一聲，第 2 首叮兩聲，依此類推。</li>
+    <li>每次換歌後，點亮螢幕看歌名，不要解鎖。</li>
   </ol>
+  <button id="go" disabled>準備中…</button>
+  <p id="now">共 4 首，80 秒，播完會自己停。</p>
+  <button id="copy">複製紀錄</button>
 </main>
+<audio id="audio" playsinline></audio>
+<script src="tape.js?v=t4"></script>
+<script>
+'use strict';
+const VERSION = '測試 4', CLIPS = ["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"];
+const $ = id => document.getElementById(id), el = $('audio'), ms = navigator.mediaSession;
+$('ver').textContent = VERSION;
+const logs = [], note = t => logs.push(new Date().toTimeString().slice(0, 8) + '.' + String(Date.now() % 1000).padStart(3, '0') + ' ' + t);
+/* 2 和 1 用同一個封面網址（正式版現在的做法）；3 換成自己的網址；4 沿用 3 的網址，另外加暫停再播 */
+const ART = ['icon-512.png', 'icon-512.png', 'icon-512.png?song=3', 'icon-512.png?song=3'];
+const NAME = ['第 1 首 開始', '第 2 首 舊方法', '第 3 首 新方法', '第 4 首 備案'];
+const list = NAME.map((title, i) => ({ id: 's' + i, i, title, name: i + '.m4a', kind: 'audio' }));
+for (const a of new Set(ART)) { const im = new Image(); im.src = a; }
 
-<main id="login" class="page" hidden>
-  <h1>我的影音</h1>
-  <p id="loginNote">登入後就能播放 Drive 裡的音樂和影片。只會讀取，不會修改或刪除檔案。</p>
-  <form id="passForm" hidden>
-    <label class="field"><span>通關密碼（這支手機只要輸入一次）</span>
-      <input id="passInput" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false"></label>
-    <button id="passBtn" class="primary" type="submit">進入</button>
-  </form>
-  <button id="loginBtn" class="primary" type="button">用 Google 登入</button>
-  <p id="loginError" class="error" role="alert" hidden></p>
-  <button id="resetBtn" class="link" type="button">更改用戶端 ID</button>
-</main>
-
-<div id="app" hidden>
-  <header>
-    <div class="bar">
-      <button id="upBtn" class="icon" type="button" aria-label="回上一層"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
-      <h1 id="folderName"></h1><small id="ver"></small>
-      <button id="menuBtn" class="icon" type="button" aria-label="設定"><svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h14"/></svg></button>
-    </div>
-    <div id="videoBox" hidden><video id="video" playsinline muted preload="auto"></video>
-      <div id="vui">
-        <div class="vtop"><span id="vTitle"></span></div>
-        <div class="vmid">
-          <button id="vPrev" class="icon" type="button" aria-label="上一首"><svg viewBox="0 0 24 24"><path d="M6 5v14M19 5L9 12l10 7z"/></svg></button>
-          <button id="vPlay" class="icon" type="button" aria-label="播放"><svg viewBox="0 0 24 24"><path id="vPlayPath" d="M8 5l11 7-11 7z"/></svg></button>
-          <button id="vNext" class="icon" type="button" aria-label="下一首"><svg viewBox="0 0 24 24"><path d="M18 5v14M5 5l10 7-10 7z"/></svg></button>
-        </div>
-        <div class="vbot"><span id="vCur">0:00</span><input id="vSeek" type="range" min="0" max="1000" value="0" aria-label="播放進度"><span id="vDur">0:00</span><select id="vSpeed" class="speed" aria-label="播放速度"></select>
-          <button id="fsBtn" class="icon" type="button" aria-label="全螢幕"><svg viewBox="0 0 24 24"><path id="fsPath" d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button></div>
-      </div></div>
-    <div id="lyricBox" hidden><div id="lyrics"></div>
-      <div class="lybtn"><button id="lyBig" class="icon" type="button" aria-label="歌詞放大">字＋</button><button id="lySmall" class="icon" type="button" aria-label="歌詞縮小">字－</button><button id="lyFs" class="icon" type="button" aria-label="放大歌詞"><svg viewBox="0 0 24 24"><path id="lyFsPath" d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button></div></div>
-    <div id="renewBar" class="notice" hidden><span id="renewText"></span><button id="renewBtn" type="button">重新登入</button></div>
-    <div id="resumeBar" class="notice" hidden><span id="resumeText"></span><button id="resumeBtn" type="button">繼續播放</button></div>
-  </header>
-
-  <main>
-    <div class="tools">
-      <input id="search" type="search" placeholder="搜尋這個資料夾" aria-label="搜尋這個資料夾">
-      <button id="playAll" type="button">全部播放</button>
-    </div>
-    <div class="under"><p id="status" class="status" role="status"></p><button id="dlAll" type="button" hidden></button></div>
-    <ul id="list"></ul>
-  </main>
-
-  <footer id="player" hidden>
-    <div class="now"><span id="nowTitle"></span><span id="nowPos"></span><select id="speed" class="speed" aria-label="播放速度"></select></div>
-    <div class="seek"><span id="tCur">0:00</span><input id="seek" type="range" min="0" max="1000" value="0" aria-label="播放進度"><span id="tDur">0:00</span></div>
-    <div class="ctrl">
-      <button id="shuffle" class="icon" type="button" aria-label="隨機播放" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M4 7h3l10 10h3M4 17h3l3-3M14 10l3-3h3M18 5l2 2-2 2M18 15l2 2-2 2"/></svg></button>
-      <button id="prev" class="icon" type="button" aria-label="上一首"><svg viewBox="0 0 24 24"><path d="M6 5v14M19 5L9 12l10 7z"/></svg></button>
-      <button id="play" class="icon big" type="button" aria-label="播放"><svg viewBox="0 0 24 24"><path id="playPath" d="M8 5l11 7-11 7z"/></svg></button>
-      <button id="next" class="icon" type="button" aria-label="下一首"><svg viewBox="0 0 24 24"><path d="M18 5v14M5 5l10 7-10 7z"/></svg></button>
-      <button id="loop" class="icon" type="button" aria-label="循環：關閉"><svg viewBox="0 0 24 24"><path d="M6 10V8h12l-3-3M18 14v2H6l3 3"/></svg><b id="loopOne" hidden>1</b></button>
-    </div>
-  </footer>
-</div>
-
-<dialog id="menu">
-  <h2>設定</h2>
-  <label class="row"><span>顯示歌詞<small>音樂檔旁邊有同檔名的 .lrc 就會顯示</small></span><input id="showLyrics" type="checkbox"></label>
-  <div class="row"><span>下載到手機的歌<small id="dlInfo"></small></span><button id="dlClear" type="button">全部刪除</button></div>
-  <form id="folderForm">
-    <label class="field"><span>想聽別的資料夾：先在 Drive 把它分享給 music-reader 帳號（檢視者），再貼上網址設成首頁</span>
-      <input id="folderInput" autocomplete="off" placeholder="https://drive.google.com/drive/folders/…"></label>
-    <p id="folderError" class="error" role="alert" hidden></p>
-    <div class="btns"><button type="submit">設成首頁</button><button id="setHere" type="button">用目前的資料夾</button></div>
-  </form>
-  <p id="account" class="muted"></p>
-  <div class="btns"><button id="renew2" type="button">重新登入</button><button id="logout" type="button">登出</button></div>
-  <button id="copyLog" class="link" type="button">複製問題紀錄</button>
-  <button id="closeMenu" class="primary" type="button">完成</button>
-</dialog>
-
-<audio id="audio" preload="auto"></audio>
-<div id="loading" role="status"><i></i><span>載入中…</span></div>
-<div id="toast" role="status" hidden></div>
-<script src="config.js"></script>
-<script src="tape.js?v=t3"></script>
-<script src="app.js?v=t3"></script>
+/* 只有「叮」和「靜音」兩小段，每首照順序重複成約 20 秒：第 n 首每輪叮 n 聲 */
+const raw = CLIPS.map(c => parseM4a(Uint8Array.from(atob(c), x => x.charCodeAt(0)).buffer));
+function song(n) {
+  const [d] = raw, frames = d.frags[0].to, scale = Math.round(frames * 1024 / d.dur), unit = frames * 1024, count = Math.round(20 / d.dur / 6) * 6, frags = [];
+  for (let k = 0; k < count; k++) frags.push({ a: k * unit / scale, b: (k + 1) * unit / scale });
+  return { init: d.init, mime: d.mime, dur: count * unit / scale, frags, cut(k) {
+    const c = raw[k % 6 < n ? 0 : 1].cut(0);
+    for (let p = 0; p < 200; p++) if (c[p] === 116 && c[p + 1] === 102 && c[p + 2] === 100 && c[p + 3] === 116) { c.set(be(0, k * unit), p + 8); break; }
+    return c;
+  } };
+}
+parseM4a = song;
+let timers = [];
+const lockInfo = it => { ms.metadata = new MediaMetadata({ title: it.title, artist: '影音測試', artwork: [{ src: ART[it.i], sizes: '512x512', type: 'image/png' }] }); ms.playbackState = 'playing'; };
+function show(it) {
+  note('song ' + (it.i + 1));
+  $('now').textContent = '現在播：' + it.title;
+  lockInfo(it);
+  timers.forEach(clearTimeout);
+  timers = [1000, 4000].map(t => setTimeout(lockInfo, t, it));      // 正式版也會補送兩次
+}
+const tape = new Tape(el, {
+  note,
+  bytes: async it => it.i + 1,
+  near: () => true,
+  next: it => list[it.i + 1] || null,
+  landed(it) { tape.AHEAD = 15; show(it); },      // 邊播邊接，跟正式版一樣
+  cross(it) {
+    show(it);
+    if (it.i === 3) { el.pause(); const p = k => el.play().then(() => note('resumed'), e => { note('resume ' + e.name); if (k) setTimeout(p, 400, k - 1); }); p(5); }
+  },
+  broken: () => note('broken')
+});
+el.addEventListener('timeupdate', () => { if (tape.on && !el.ended && isFinite(el.duration)) try { ms.setPositionState({ duration: el.duration, position: Math.min(el.currentTime, el.duration), playbackRate: 1 }); } catch {} });
+for (const t of ['playing', 'pause', 'ended', 'waiting', 'error']) el.addEventListener(t, () => note(t + ' ' + el.currentTime.toFixed(1)));
+document.addEventListener('visibilitychange', () => note(document.hidden ? 'HIDDEN' : 'VISIBLE'));
+const keys = () => { for (const [a, f] of [['play', () => el.play().catch(() => {})], ['pause', () => el.pause()], ['seekbackward', null], ['seekforward', null], ['nexttrack', () => {}], ['previoustrack', () => {}]]) try { ms.setActionHandler(a, f); } catch {} };
+el.addEventListener('playing', keys);
+el.addEventListener('ended', () => { timers.forEach(clearTimeout); $('now').textContent = '測完了。請回到聊天告訴我：在鎖屏上看過第幾首的歌名？進度條有沒有重新跑？'; $('go').textContent = '再播一次'; $('go').disabled = false; });
+try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
+$('go').onclick = () => {
+  $('go').disabled = true; $('go').textContent = '播放中，可以鎖屏了';
+  note('start ' + (tape.managed ? 'managed' : 'plain'));
+  tape.close();
+  tape.go(list[0], 0).then(ok => { if (!ok) $('now').textContent = '這支手機放不出來，請按「複製紀錄」貼給我。'; });
+};
+$('copy').onclick = async () => { const t = [VERSION, navigator.userAgent, ...logs].join('\n'); try { await navigator.clipboard.writeText(t); $('copy').textContent = '已複製'; } catch { prompt('請複製', t); } };
+if (!tape.MS || !ms) $('go').textContent = '這支手機不支援'; else { $('go').disabled = false; $('go').textContent = '播放'; }
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+</script>
 </body>
 </html>
